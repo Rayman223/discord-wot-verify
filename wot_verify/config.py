@@ -21,6 +21,15 @@ class Config:
     log_channel_id: int = 0
     visitor_role_id: int = 0
     birthday_channel_id: int = 0
+    promotion_channel_id: int = 0
+    moderator_role_id: int = 0
+    contributor_role_id: int = 0
+
+    @property
+    def promotions_enabled(self):
+        return bool(
+            self.promotion_channel_id and self.moderator_role_id and self.contributor_role_id
+        )
 
     @classmethod
     def load(cls):
@@ -39,6 +48,9 @@ class Config:
             clan_role_id=int(os.getenv("CLAN_CONTACT_ROLE_ID", "0")),
             visitor_role_id=int(os.getenv("VISITOR_ROLE_ID", "0")),
             birthday_channel_id=int(os.getenv("BIRTHDAY_CHANNEL_ID", "0")),
+            promotion_channel_id=int(os.getenv("PROMOTION_CHANNEL_ID", "0")),
+            moderator_role_id=int(os.getenv("MODERATOR_ROLE_ID", "0")),
+            contributor_role_id=int(os.getenv("CONTRIBUTOR_ROLE_ID", "0")),
         )
         if not 0 <= config.log_channel_id < 2**63:
             raise ValueError("LOG_CHANNEL_ID must be a positive channel ID, or 0 to disable")
@@ -72,4 +84,21 @@ class Config:
             config.clan_role_id or -1,
         }:
             raise ValueError("VISITOR_ROLE_ID must be a separate positive role ID, or 0 to disable")
+        for name, value in (
+            ("PROMOTION_CHANNEL_ID", config.promotion_channel_id),
+            ("MODERATOR_ROLE_ID", config.moderator_role_id),
+            ("CONTRIBUTOR_ROLE_ID", config.contributor_role_id),
+        ):
+            if not 0 <= value < 2**63:
+                raise ValueError(f"{name} must be a positive Discord ID, or 0 to disable")
+        if config.moderator_role_id == config.guild_id:
+            raise ValueError("MODERATOR_ROLE_ID cannot be the @everyone role")
+        if config.contributor_role_id and config.contributor_role_id in {
+            config.guild_id,
+            config.moderator_role_id,
+            config.role_id,
+            config.clan_role_id,
+            config.visitor_role_id,
+        }:
+            raise ValueError("CONTRIBUTOR_ROLE_ID must be a separate role")
         return config

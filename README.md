@@ -238,6 +238,33 @@ After partially successful verification, the callback page offers **Retry synchr
 
 Migrations 005–007 run automatically at startup and preserve existing links. After deployment, run the [normal Unraid update script](docs/unraid-update.md), then `/setup` to record the panel, first deleting an old untracked panel if needed. No SWAG changes are required: `/resync` uses the same proxy. Never enable logging of login URLs or form bodies.
 
+## Content promotion requests
+
+Members can use **Request a promotion** on the verification panel to submit a title,
+description and optional link for World of Tanks content. The bot confirms privately
+and creates one private thread per pending request. Clicking the panel button again
+returns the existing thread link.
+
+Set `PROMOTION_CHANNEL_ID` to a regular text channel visible to applicants,
+`MODERATOR_ROLE_ID` to the moderation role, and `CONTRIBUTOR_ROLE_ID` to the separate
+role awarded upon approval. All three are needed to enable the feature. Run
+`/diagnose`, then `/setup` in the verification panel channel after redeploying.
+The bot needs **View Channel**, **Read Message History**, **Embed Links**,
+**Create Private Threads**, **Send Messages in Threads** and **Manage Threads**
+in the promotion channel. The moderation role needs **View Channel**,
+**Read Message History** and **Manage Threads** there to access private threads.
+The role must be mentionable or the bot must be permitted to mention it. Applicants
+need **View Channel** and **Read Message History**, plus **Send Messages in
+Threads** if they should be able to reply. Give the bot **Manage Roles** and
+place its highest role above **Contributor**.
+
+The bot mentions the configured moderator role in the thread. Moderators can
+approve to grant **Contributor**, or refuse with a reason visible to the member
+before the thread is locked and archived. Approved threads follow the channel's
+normal auto-archive behavior. Requests and decisions survive bot restarts.
+If a role update fails, moderators can retry **Accept** after correcting the
+Discord configuration.
+
 ## Development and checks
 
 Python 3.12:

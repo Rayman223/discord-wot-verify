@@ -17,6 +17,7 @@ from .nicknames import without_birthday_candles, without_managed_tag
 from .notices import VerificationNotices
 from .openid import OpenID
 from .profile import register_profile_command
+from .promotions import PromotionDecisionView, Promotions
 from .reports import diagnose_report, status_report
 from .role_removal import request_role_removal
 from .security import States
@@ -52,6 +53,14 @@ class LoginView(discord.ui.View):
         )
         remove.callback = self.remove_role
         self.add_item(remove)
+        if getattr(bot.config, "promotions_enabled", False):
+            promotion = discord.ui.Button(
+                label=bot.t("promotion_button"),
+                custom_id="wot:promotion:v1",
+                style=discord.ButtonStyle.secondary,
+            )
+            promotion.callback = bot.promotions.start
+            self.add_item(promotion)
 
     async def remove_role(self, interaction):
         await request_role_removal(self.bot, interaction)
@@ -99,6 +108,7 @@ class VerifyBot(discord.Client):
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.config = config
         self.store = Store(config.database)
+        self.promotions = Promotions(self)
         self.audit = AuditJournal(self)
         self.notices = VerificationNotices(self)
         self.birthdays = Birthdays(self)
@@ -123,6 +133,7 @@ class VerifyBot(discord.Client):
         self.wg = Wargaming(self.session, self.config.wg_app_id, self.config.region)
         self.openid = OpenID(self.session, self.config.public_url, self.config.region, self.store)
         self.add_view(LoginView(self))
+        self.add_view(PromotionDecisionView(self.promotions))
         self.runner = web.AppRunner(application(self), access_log=None)
         await self.runner.setup()
         await web.TCPSite(self.runner, "0.0.0.0", self.config.port).start()
