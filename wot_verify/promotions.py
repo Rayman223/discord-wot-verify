@@ -179,11 +179,21 @@ class Promotions:
         target = interaction.followup.send if followup else interaction.response.send_message
         await target(self.bot.t(key).format(**values), ephemeral=True)
 
-    def member_error(self, interaction):
+    def availability_error(self, interaction):
         if interaction.guild_id != self.bot.config.guild_id:
             return "wrong_server"
         if not getattr(self.bot.config, "promotions_enabled", False):
             return "promotion_unavailable"
+        return None
+
+    def has_player_role(self, member):
+        return any(role.id == self.bot.config.role_id for role in member.roles)
+
+    def member_error(self, interaction):
+        if error := self.availability_error(interaction):
+            return error
+        if not self.has_player_role(interaction.user):
+            return "promotion_player_required"
         return None
 
     async def start(self, interaction):
@@ -395,7 +405,7 @@ class Promotions:
         return embed.set_footer(text=f"#{row['id']}")
 
     def moderator_request(self, interaction, message):
-        error = self.member_error(interaction)
+        error = self.availability_error(interaction)
         if error:
             return None, error
         role_id = self.bot.config.moderator_role_id
@@ -439,7 +449,7 @@ class Promotions:
 
         if decision == "accepted" and not row["role_granted"]:
             try:
-                granted = await self.grant_role(interaction.guild, row["member_id"])
+                error = await self.grant_role(interaction.guild, row["member_id"])
             except IO_ERRORS as exc:
                 log.warning(
                     "Contributor role update could not be confirmed (%s, %s)",
@@ -447,9 +457,9 @@ class Promotions:
                     getattr(exc, "code", None),
                 )
                 return "promotion_role_failed"
-            if not granted:
+            if error:
                 self.store.reset_acceptance(row["id"])
-                return "promotion_role_failed"
+                return error
             self.store.mark_granted(row["id"])
 
         try:
@@ -467,9 +477,11 @@ class Promotions:
         role_id = config.contributor_role_id
         member = await guild.fetch_member(member_id)
         if any(role.id == role_id for role in member.roles):
-            return True
+            return None
+        if not self.has_player_role(member):
+            return "promotion_applicant_player_required"
         if contributor_problem(guild, config):
-            return False
+            return "promotion_role_failed"
         try:
             await member.add_roles(guild.get_role(role_id), reason="Promotion request accepted")
         except discord.HTTPException as exc:
@@ -478,8 +490,9 @@ class Promotions:
             # discord.py can retry an ambiguous response internally before
             # returning a 4xx. Check the actual role before allowing refusal.
             member = await guild.fetch_member(member_id)
-            return any(role.id == role_id for role in member.roles)
-        return True
+            if not any(role.id == role_id for role in member.roles):
+                return "promotion_role_failed"
+        return None
 
     async def publish_decision(self, interaction, message, row, fresh):
         t = self.bot.t

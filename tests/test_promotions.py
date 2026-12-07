@@ -44,10 +44,11 @@ class DiscordScenario:
     def __init__(self, bot):
         self.bot = bot
         self.bot._connection.user = SimpleNamespace(id=50)
+        self.player = Role(1, bot.config.role_id)
         self.moderator = Role(10, 4)
         self.contributor = Role(2, 5)
-        self.roles = {4: self.moderator, 5: self.contributor}
-        self.member = SimpleNamespace(id=7, roles=[], add_roles=AsyncMock())
+        self.roles = {role.id: role for role in (self.player, self.moderator, self.contributor)}
+        self.member = SimpleNamespace(id=7, roles=[self.player], add_roles=AsyncMock())
         self.staff = SimpleNamespace(id=8, roles=[self.moderator])
         self.me = SimpleNamespace(
             id=50, top_role=Role(20, 50), guild_permissions=discord.Permissions(manage_roles=True)
@@ -196,6 +197,37 @@ def scenario(tmp_path, monkeypatch):
     bot.store.close()
 
 
+async def test_panel_privately_directs_non_player_to_verification(scenario):
+    scenario.member.roles.remove(scenario.player)
+    click = scenario.interaction()
+
+    await LoginView(scenario.bot).children[-1].callback(click)
+
+    click.response.send_message.assert_awaited_once_with(
+        scenario.bot.t("promotion_player_required"), ephemeral=True
+    )
+    assert "Se connecter avec Wargaming" in click.response.send_message.await_args.args[0]
+    scenario.parent.create_thread.assert_not_awaited()
+
+
+async def test_form_submission_rechecks_player_role(scenario):
+    form_click = scenario.interaction()
+    await scenario.bot.promotions.show_form(form_click)
+    form = form_click.response.send_modal.await_args.args[0]
+    form.name._value = "WoT Twitch"
+    form.description._value = "Tank guides"
+    scenario.member.roles.remove(scenario.player)
+    submit = scenario.interaction()
+
+    await form.on_submit(submit)
+
+    submit.response.send_message.assert_awaited_once_with(
+        scenario.bot.t("promotion_player_required"), ephemeral=True
+    )
+    assert scenario.bot.promotions.store.open_request(1, scenario.member.id) is None
+    scenario.parent.create_thread.assert_not_awaited()
+
+
 async def test_panel_form_submission_and_repeat_reuses_private_thread(scenario):
     bot = scenario.bot
     panel = LoginView(bot)
@@ -310,7 +342,7 @@ async def test_retry_after_database_restore_does_not_reuse_an_old_private_thread
     with scenario.bot.store.db:
         # Discord still has the thread, but the restored snapshot predates it.
         scenario.bot.store.db.execute("DELETE FROM promotions")
-    new_member = SimpleNamespace(id=9, roles=[])
+    new_member = SimpleNamespace(id=9, roles=[scenario.player])
     submission = scenario.interaction(user=new_member)
     create = scenario.parent.create_thread.side_effect
     scenario.parent.create_thread.side_effect = TimeoutError
@@ -479,6 +511,26 @@ async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
     assert member.add_roles.await_count == 2
     assert len(thread.messages) == 2 and thread.send.await_count == 2
     assert scenario.bot.promotions.store.open_request(1, member.id) is None
+
+
+async def test_acceptance_requires_applicant_to_still_have_player_role(scenario):
+    thread = await scenario.submit()
+    scenario.member.roles.remove(scenario.player)
+    accept = PromotionDecisionView(scenario.bot.promotions).children[0].callback
+    attempt = scenario.interaction(user=scenario.staff, thread=thread)
+
+    await accept(attempt)
+
+    attempt.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_applicant_player_required"), ephemeral=True
+    )
+    scenario.member.add_roles.assert_not_awaited()
+    assert scenario.bot.promotions.store.open_request(1, scenario.member.id)["decision"] is None
+
+    scenario.member.roles.append(scenario.player)
+    await accept(scenario.interaction(user=scenario.staff, thread=thread))
+    scenario.member.add_roles.assert_awaited_once()
+    assert scenario.bot.promotions.store.open_request(1, scenario.member.id) is None
 
 
 async def test_uncertain_grant_is_reconciled_even_after_bot_loses_manage_roles(scenario):
