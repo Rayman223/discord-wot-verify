@@ -243,7 +243,8 @@ Migrations 005–007 run automatically at startup and preserve existing links. A
 Members can use **Request a promotion** on the verification panel to submit a title,
 description and optional link for World of Tanks content. The bot confirms privately
 and creates one private thread per pending request. Clicking the panel button again
-returns the existing thread link.
+returns the existing thread link when the member has access. Members who have lost
+access receive a private prompt to contact a moderator.
 
 Set `PROMOTION_CHANNEL_ID` to a regular text channel visible to applicants,
 `MODERATOR_ROLE_ID` to the moderation role, and `CONTRIBUTOR_ROLE_ID` to the separate

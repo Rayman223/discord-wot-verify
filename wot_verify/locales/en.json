@@ -276,6 +276,7 @@
   "promotion_no_channel_access": "You cannot access the promotion channel. Ask a moderator to check your permissions.",
   "promotion_submit_failed": "Discord could not finish opening your request. Click Request a promotion again to retry.",
   "promotion_submitted": "Your request was sent to the moderators. [Open your private thread]({url}).",
+  "promotion_thread_access_lost": "You can no longer open the private thread for your request. Contact a moderator for help accessing it.",
   "promotion_existing": "You already have an open request. [Open your private thread]({url}).",
   "promotion_start_again": "You can submit a new request. Click Request a promotion again to open the form.",
   "promotion_summary": "Content promotion request",

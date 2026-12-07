@@ -99,7 +99,17 @@ class DiscordScenario:
         thread.archived = thread.locked = False
         thread.jump_url = f"https://discord.com/channels/1/{thread.id}"
         thread.messages = []
-        thread.add_user = AsyncMock()
+        thread.member_ids = set()
+        thread.add_user = AsyncMock(side_effect=lambda member: thread.member_ids.add(member.id))
+
+        async def fetch_member(member_id):
+            if member_id not in thread.member_ids:
+                raise discord.NotFound(
+                    SimpleNamespace(status=404, reason="Not Found"), "Unknown Thread Member"
+                )
+            return SimpleNamespace(id=member_id)
+
+        thread.fetch_member = AsyncMock(side_effect=fetch_member)
 
         async def edit(**changes):
             for key, value in changes.items():
@@ -226,6 +236,42 @@ async def test_panel_form_submission_and_repeat_reuses_private_thread(scenario):
 
     bot.config = replace(bot.config, promotion_channel_id=0)
     assert all(button.custom_id != "wot:promotion:v1" for button in LoginView(bot).children)
+
+
+@pytest.mark.parametrize("recorded_message", [True, False])
+async def test_panel_directs_member_who_left_thread_to_moderation(scenario, recorded_message):
+    thread = await scenario.submit()
+    thread.member_ids.remove(scenario.member.id)
+    if not recorded_message:
+        # Discord posted the summary, but the bot lost the response before saving its ID.
+        with scenario.bot.store.db:
+            scenario.bot.store.db.execute("UPDATE promotions SET message_id=NULL")
+    scenario.reopen()
+
+    repeated = scenario.interaction()
+    await LoginView(scenario.bot).children[-1].callback(repeated)
+
+    repeated.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_thread_access_lost"), ephemeral=True
+    )
+    thread.fetch_member.assert_awaited_once_with(scenario.member.id)
+    thread.add_user.assert_awaited_once_with(scenario.member)
+    thread.send.assert_awaited_once()
+    request = scenario.bot.promotions.store.open_request(1, scenario.member.id)
+    assert request["message_id"] == thread.messages[0].id
+
+
+async def test_panel_links_thread_for_moderator_who_has_not_joined(scenario):
+    thread = await scenario.submit()
+    thread.member_ids.clear()
+    scenario.member_perms.manage_threads = True
+
+    repeated = scenario.interaction()
+    await LoginView(scenario.bot).children[-1].callback(repeated)
+
+    assert thread.jump_url in repeated.followup.send.await_args.args[0]
+    thread.fetch_member.assert_not_awaited()
+    thread.add_user.assert_awaited_once_with(scenario.member)
 
 
 async def test_submission_reconciles_thread_and_ping_after_lost_responses(scenario):

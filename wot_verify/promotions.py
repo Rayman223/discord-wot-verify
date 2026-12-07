@@ -252,6 +252,9 @@ class Promotions:
                     thread = None
         replacing_message = row is not None and thread is not None and row["message_id"] is not None
         if replacing_message:
+            parent = guild.get_channel(row["channel_id"])
+            if not await self.can_read_thread(thread, parent, member):
+                return "promotion_thread_access_lost", {}
             try:
                 await thread.fetch_message(row["message_id"])
             except discord.NotFound:
@@ -294,12 +297,14 @@ class Promotions:
             else:
                 thread = await self.find_or_create_thread(guild, parent, row["id"], created)
                 self.store.save_thread(row["id"], thread.id)
-        if thread.archived:
-            thread = await thread.edit(archived=False)
-        await thread.add_user(member)
         # Recover a successful send when the response or the process was lost.
         message = None if created else await self.find_message(thread, row["id"])
+        recovered = message is not None
         if message is None:
+            if thread.archived:
+                thread = await thread.edit(archived=False)
+            if not replacing_message:
+                await thread.add_user(member)
             view = PromotionDecisionView(self)
             # setup_hook registers these IDs globally. The outgoing view only
             # renders the components; it needs no per-message listener.
@@ -316,7 +321,27 @@ class Promotions:
                 nonce=f"pc:{row['message_id']}" if replacing_message else f"ps:{row['id']}",
             )
         self.store.save_message(row["id"], message.id)
+        if (
+            recovered
+            and not replacing_message
+            and not await self.can_read_thread(thread, parent, member)
+        ):
+            return "promotion_thread_access_lost", {}
         return "promotion_submitted", {"url": thread.jump_url}
+
+    async def can_read_thread(self, thread, parent, member):
+        if parent is None:
+            return False
+        permissions = parent.permissions_for(member)
+        if not (permissions.view_channel and permissions.read_message_history):
+            return False
+        if permissions.manage_threads:
+            return True
+        try:
+            await thread.fetch_member(member.id)
+        except discord.NotFound:
+            return False
+        return True
 
     async def find_or_create_thread(self, guild, parent, request_id, created):
         name = f"promotion-{request_id}"

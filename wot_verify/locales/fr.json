@@ -276,6 +276,7 @@
   "promotion_no_channel_access": "Vous ne pouvez pas accéder au salon des demandes. Demandez à un modérateur de vérifier vos permissions.",
   "promotion_submit_failed": "Discord n’a pas pu terminer l’ouverture de votre demande. Cliquez à nouveau sur Demander une promotion pour réessayer.",
   "promotion_submitted": "Votre demande a été envoyée aux modérateurs. [Ouvrir votre fil privé]({url}).",
+  "promotion_thread_access_lost": "Vous n’avez plus accès au fil privé de votre demande. Contactez un modérateur pour retrouver cet accès.",
   "promotion_existing": "Vous avez déjà une demande en cours. [Ouvrir votre fil privé]({url}).",
   "promotion_start_again": "Vous pouvez soumettre une nouvelle demande. Cliquez à nouveau sur Demander une promotion pour ouvrir le formulaire.",
   "promotion_summary": "Demande de promotion de contenu",
