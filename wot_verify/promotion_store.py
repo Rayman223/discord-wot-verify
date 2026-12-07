@@ -8,16 +8,16 @@ class PromotionStore:
             (guild_id, member_id),
         ).fetchone()
 
-    def reserve(self, guild_id, member_id, channel_id, title, description, url):
+    def reserve(self, request_id, guild_id, member_id, channel_id, title, description, url):
         with self.db:
             created = (
                 self.db.execute(
                     """
-                INSERT INTO promotions (guild_id, member_id, channel_id, title, description, url)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, member_id) WHERE closed=0 DO NOTHING
+                INSERT INTO promotions (id, guild_id, member_id, channel_id, title, description, url)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
-                    (guild_id, member_id, channel_id, title, description, url),
+                    (request_id, guild_id, member_id, channel_id, title, description, url),
                 ).rowcount
                 == 1
             )

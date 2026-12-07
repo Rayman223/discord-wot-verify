@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 from dataclasses import dataclass, field, replace
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -69,6 +70,8 @@ class DiscordScenario:
         self.parent.type = discord.ChannelType.text
         self.parent.permissions_for.side_effect = self.permissions_for
         self.channels = {}
+        self.interaction_ids = count(100)
+        self.message_ids = count(60)
         self.guild = SimpleNamespace(
             id=1,
             me=self.me,
@@ -105,7 +108,7 @@ class DiscordScenario:
 
         async def send(content, **kwargs):
             message = SimpleNamespace(
-                id=60 + len(thread.messages),
+                id=next(self.message_ids),
                 author=self.bot.user,
                 content=content,
                 embeds=[kwargs["embed"]],
@@ -114,6 +117,15 @@ class DiscordScenario:
             thread.messages.append(message)
             return message
 
+        async def fetch_message(message_id):
+            for message in thread.messages:
+                if message.id == message_id:
+                    return message
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
+            )
+
+        thread.fetch_message = AsyncMock(side_effect=fetch_message)
         thread.edit = AsyncMock(side_effect=edit)
         thread.send = AsyncMock(side_effect=send)
         thread.history = Mock(side_effect=lambda **_: history(thread.messages))
@@ -122,6 +134,7 @@ class DiscordScenario:
 
     def interaction(self, *, user=None, thread=None):
         return SimpleNamespace(
+            id=next(self.interaction_ids),
             guild_id=1,
             guild=self.guild,
             user=self.member if user is None else user,
@@ -194,13 +207,13 @@ async def test_panel_form_submission_and_repeat_reuses_private_thread(scenario):
 
     thread = scenario.channels[30]
     scenario.parent.create_thread.assert_awaited_once_with(
-        name="promotion-1", type=discord.ChannelType.private_thread, invitable=False
+        name=f"promotion-{submit.id}", type=discord.ChannelType.private_thread, invitable=False
     )
     thread.add_user.assert_awaited_once_with(scenario.member)
     posted = thread.send.await_args
     assert posted.args == ("<@&4>",)
     assert posted.kwargs["allowed_mentions"].to_dict() == {"roles": [4], "parse": []}
-    assert posted.kwargs["view"].is_persistent()
+    assert posted.kwargs["view"].is_persistent() and posted.kwargs["view"].is_finished()
     assert "twitch.tv/wot" in posted.kwargs["embed"].fields[-1].value
     assert thread.jump_url in submit.followup.send.await_args.args[0]
 
@@ -244,6 +257,73 @@ async def test_submission_reconciles_thread_and_ping_after_lost_responses(scenar
     assert row["message_id"] == thread.messages[0].id
     thread.send.assert_awaited_once()
     scenario.parent.create_thread.assert_awaited_once()
+
+
+async def test_retry_after_database_restore_does_not_reuse_an_old_private_thread(scenario):
+    previous_thread = await scenario.submit()
+    with scenario.bot.store.db:
+        # Discord still has the thread, but the restored snapshot predates it.
+        scenario.bot.store.db.execute("DELETE FROM promotions")
+    new_member = SimpleNamespace(id=9, roles=[])
+    submission = scenario.interaction(user=new_member)
+    create = scenario.parent.create_thread.side_effect
+    scenario.parent.create_thread.side_effect = TimeoutError
+    await scenario.bot.promotions.submit(submission, ("WoT", "Replays", ""))
+
+    scenario.reopen()
+    scenario.parent.create_thread.side_effect = create
+    await scenario.bot.promotions.start(scenario.interaction(user=new_member))
+    new_thread = scenario.channels[31]
+    assert new_thread.name == f"promotion-{submission.id}"
+    new_thread.add_user.assert_awaited_once_with(new_member)
+    previous_thread.add_user.assert_awaited_once_with(scenario.member)
+    previous_thread.send.assert_awaited_once()
+
+
+async def test_deleted_moderation_message_is_replaced_without_another_role_ping(scenario):
+    thread = await scenario.submit()
+    original = thread.messages.pop()
+    send = thread.send.side_effect
+
+    async def lose_send_response(*args, **kwargs):
+        await send(*args, **kwargs)
+        raise TimeoutError
+
+    thread.send.side_effect = lose_send_response
+    await scenario.bot.promotions.start(scenario.interaction())
+    assert thread.send.await_args.args == (None,)
+    assert thread.send.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+
+    scenario.reopen()
+    scenario.me.guild_permissions.manage_roles = False
+    await scenario.bot.promotions.start(scenario.interaction())
+    request = scenario.bot.promotions.store.for_thread(1, thread.id)
+    assert request["message_id"] == thread.messages[0].id != original.id
+    assert thread.send.await_count == 2
+
+    click = scenario.interaction(user=scenario.staff, thread=thread)
+    await PromotionDecisionView(scenario.bot.promotions).children[1].callback(click)
+    click.response.send_modal.assert_awaited_once()
+
+
+async def test_deleted_parent_does_not_block_member_after_channel_change(scenario):
+    service = scenario.bot.promotions
+    scenario.parent.create_thread.side_effect = TimeoutError
+    await service.submit(scenario.interaction(), ("WoT", "Tank guides", ""))
+    assert service.store.open_request(1, scenario.member.id)["thread_id"] is None
+
+    scenario.bot.config = replace(scenario.bot.config, promotion_channel_id=13)
+    scenario.parent.id = 13
+    scenario.guild.get_channel = lambda channel_id: scenario.parent if channel_id == 13 else None
+    scenario.guild.fetch_channel.side_effect = discord.NotFound(
+        SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel"
+    )
+    await service.start(scenario.interaction())
+    assert service.store.open_request(1, scenario.member.id) is None
+
+    scenario.parent.create_thread.side_effect = scenario.create_thread
+    await service.submit(scenario.interaction(), ("WoT", "Tank guides", ""))
+    assert service.store.open_request(1, scenario.member.id)["channel_id"] == 13
 
 
 async def test_concurrent_submissions_reserve_one_request_and_one_ping(scenario):
@@ -355,6 +435,48 @@ async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
     assert scenario.bot.promotions.store.open_request(1, member.id) is None
 
 
+async def test_uncertain_grant_is_reconciled_even_after_bot_loses_manage_roles(scenario):
+    thread = await scenario.submit()
+    member = scenario.member
+
+    async def grant_then_lose_response(*args, **kwargs):
+        member.roles.append(scenario.contributor)
+        raise TimeoutError
+
+    member.add_roles.side_effect = grant_then_lose_response
+    first = scenario.interaction(user=scenario.staff, thread=thread)
+    await PromotionDecisionView(scenario.bot.promotions).children[0].callback(first)
+    assert first.followup.send.await_args.args[0] == scenario.bot.t("promotion_role_failed")
+
+    scenario.reopen()
+    scenario.me.guild_permissions.manage_roles = False
+    retry = scenario.interaction(user=scenario.staff, thread=thread)
+    await PromotionDecisionView(scenario.bot.promotions).children[0].callback(retry)
+    row = scenario.bot.promotions.store.for_thread(1, thread.id)
+    assert row["closed"] and row["role_granted"] and row["decision"] == "accepted"
+    member.add_roles.assert_awaited_once()
+    assert "Contributeur" in thread.messages[-1].embeds[0].description
+
+
+async def test_grant_error_keeps_acceptance_if_the_result_cannot_be_read(scenario):
+    thread = await scenario.submit()
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+    scenario.member.add_roles.side_effect = forbidden
+    scenario.guild.fetch_member.side_effect = [scenario.member, forbidden]
+
+    attempt = scenario.interaction(user=scenario.staff, thread=thread)
+    await PromotionDecisionView(scenario.bot.promotions).children[0].callback(attempt)
+    assert attempt.followup.send.await_args.args[0] == scenario.bot.t("promotion_role_failed")
+    row = scenario.bot.promotions.store.for_thread(1, thread.id)
+    assert row["decision"] == "accepted" and not row["closed"]
+
+    refuse = scenario.interaction(user=scenario.staff, thread=thread)
+    await PromotionDecisionView(scenario.bot.promotions).children[1].callback(refuse)
+    refuse.response.send_message.assert_awaited_once_with(
+        scenario.bot.t("promotion_other_decision"), ephemeral=True
+    )
+
+
 def test_diagnose_validates_promotion_parent_permissions_and_roles(scenario):
     bot = scenario.bot
     click = scenario.interaction()
@@ -399,12 +521,12 @@ def test_promotion_migration_upgrades_existing_store_and_enforces_unique_open_re
     connection = Store(str(path))
     assert connection.get(7)["nickname"] == "Player"
     requests = PromotionStore(connection.db)
-    first, created = requests.reserve(1, 7, 12, "first", "WoT", "")
+    first, created = requests.reserve(100, 1, 7, 12, "first", "WoT", "")
     assert created
-    second, created = requests.reserve(1, 7, 12, "duplicate", "WoT", "")
+    second, created = requests.reserve(101, 1, 7, 12, "duplicate", "WoT", "")
     assert not created and second["id"] == first["id"]
     requests.close(first["id"])
-    _, created = requests.reserve(1, 7, 12, "new", "WoT", "")
+    _, created = requests.reserve(102, 1, 7, 12, "new", "WoT", "")
     assert created
     connection.close()
 

@@ -9,7 +9,7 @@ import discord
 from .promotion_store import PromotionStore
 
 log = logging.getLogger(__name__)
-IO_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
+IO_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 
 
 def parent_is_text(channel):
@@ -250,18 +250,30 @@ class Promotions:
                     self.store.close(row["id"])
                     row = None
                     thread = None
-                elif row["message_id"]:
-                    return "promotion_existing", {"url": thread.jump_url}
+        replacing_message = row is not None and thread is not None and row["message_id"] is not None
+        if replacing_message:
+            try:
+                await thread.fetch_message(row["message_id"])
+            except discord.NotFound:
+                pass
+            else:
+                return "promotion_existing", {"url": thread.jump_url}
         if row is None and fields is None:
             return "promotion_start_again", {}
 
         channel_id = row["channel_id"] if row else config.promotion_channel_id
         parent = guild.get_channel(channel_id)
+        if row and thread is None and parent is None and channel_id != config.promotion_channel_id:
+            try:
+                parent = await guild.fetch_channel(channel_id)
+            except discord.NotFound:
+                self.store.close(row["id"])
+                return "promotion_start_again", {}
         moderator = guild.get_role(config.moderator_role_id)
         if (
             not parent_is_text(parent)
             or guild.me is None
-            or contributor_problem(guild, config)
+            or (not replacing_message and contributor_problem(guild, config))
             or any(error for _, error in channel_checks(parent, guild.me, moderator))
         ):
             return "promotion_unavailable", {}
@@ -271,29 +283,37 @@ class Promotions:
 
         created = False
         if row is None:
-            row, created = self.store.reserve(guild.id, member.id, channel_id, *fields)
+            row, created = self.store.reserve(
+                interaction.id, guild.id, member.id, channel_id, *fields
+            )
+            if row is None:
+                return "promotion_start_again", {}
         if thread is None:
             if row["thread_id"]:
                 thread = await guild.fetch_channel(row["thread_id"])
             else:
                 thread = await self.find_or_create_thread(guild, parent, row["id"], created)
                 self.store.save_thread(row["id"], thread.id)
-        if row["message_id"]:
-            return "promotion_existing", {"url": thread.jump_url}
         if thread.archived:
             thread = await thread.edit(archived=False)
         await thread.add_user(member)
         # Recover a successful send when the response or the process was lost.
         message = None if created else await self.find_message(thread, row["id"])
         if message is None:
+            view = PromotionDecisionView(self)
+            # setup_hook registers these IDs globally. The outgoing view only
+            # renders the components; it needs no per-message listener.
+            view.stop()
             message = await thread.send(
-                moderator.mention,
+                None if replacing_message else moderator.mention,
                 embed=self.summary(row),
-                view=PromotionDecisionView(self),
-                allowed_mentions=discord.AllowedMentions(
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none()
+                if replacing_message
+                else discord.AllowedMentions(
                     everyone=False, users=False, roles=[moderator], replied_user=False
                 ),
-                nonce=f"ps:{row['id']}",
+                nonce=f"pc:{row['message_id']}" if replacing_message else f"ps:{row['id']}",
             )
         self.store.save_message(row["id"], message.id)
         return "promotion_submitted", {"url": thread.jump_url}
@@ -314,7 +334,10 @@ class Promotions:
             for thread in await guild.active_threads():
                 if matches(thread):
                     return thread
+            submitted_at = discord.utils.snowflake_time(request_id)
             async for thread in parent.archived_threads(private=True, limit=None):
+                if thread.archive_timestamp < submitted_at:
+                    break
                 if matches(thread):
                     return thread
         return await parent.create_thread(
@@ -391,19 +414,16 @@ class Promotions:
 
         if decision == "accepted" and not row["role_granted"]:
             try:
-                await self.grant_role(interaction.guild, row["member_id"])
-            except (ValueError, *IO_ERRORS) as exc:
-                # A definite failure can be reconsidered. An uncertain result
-                # can only be retried as an acceptance and is checked afresh.
-                if isinstance(exc, ValueError) or (
-                    isinstance(exc, discord.HTTPException) and 400 <= exc.status < 500
-                ):
-                    self.store.reset_acceptance(row["id"])
+                granted = await self.grant_role(interaction.guild, row["member_id"])
+            except IO_ERRORS as exc:
                 log.warning(
-                    "Contributor role update failed (%s, %s)",
+                    "Contributor role update could not be confirmed (%s, %s)",
                     type(exc).__name__,
                     getattr(exc, "code", None),
                 )
+                return "promotion_role_failed"
+            if not granted:
+                self.store.reset_acceptance(row["id"])
                 return "promotion_role_failed"
             self.store.mark_granted(row["id"])
 
@@ -419,12 +439,22 @@ class Promotions:
 
     async def grant_role(self, guild, member_id):
         config = self.bot.config
-        if problem := contributor_problem(guild, config):
-            raise ValueError(problem)
-        member = await guild.fetch_member(member_id)
         role_id = config.contributor_role_id
-        if role_id not in {role.id for role in member.roles}:
+        member = await guild.fetch_member(member_id)
+        if any(role.id == role_id for role in member.roles):
+            return True
+        if contributor_problem(guild, config):
+            return False
+        try:
             await member.add_roles(guild.get_role(role_id), reason="Promotion request accepted")
+        except discord.HTTPException as exc:
+            if not 400 <= exc.status < 500:
+                raise
+            # discord.py can retry an ambiguous response internally before
+            # returning a 4xx. Check the actual role before allowing refusal.
+            member = await guild.fetch_member(member_id)
+            return any(role.id == role_id for role in member.roles)
+        return True
 
     async def publish_decision(self, interaction, message, row, fresh):
         t = self.bot.t
