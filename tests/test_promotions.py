@@ -200,7 +200,7 @@ async def test_panel_form_submission_and_repeat_reuses_private_thread(scenario):
     bot = scenario.bot
     panel = LoginView(bot)
     panel_button = panel.children[-1]
-    assert panel.is_persistent() and panel_button.label == "Demander une promotion"
+    assert panel.is_persistent() and panel_button.label == "Faire sa pub"
     click = scenario.interaction()
     await panel_button.callback(click)
     prompt = click.response.send_message.await_args
