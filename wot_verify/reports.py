@@ -3,6 +3,7 @@
 import discord
 
 from .nicknames import without_birthday_candles
+from .promotions import channel_checks, contributor_problem, parent_is_text
 from .wargaming import CONTACT_RANKS
 
 
@@ -192,4 +193,21 @@ def diagnose_report(bot, interaction):
         value=bot.t("diagnose_nickname_hint"),
         inline=False,
     )
+    config = bot.config
+    if getattr(config, "promotions_enabled", False):
+        parent = guild.get_channel(config.promotion_channel_id)
+        moderator = guild.get_role(config.moderator_role_id)
+        problem = contributor_problem(guild, config)
+        check("promotion_diagnose_contributor", problem is None, problem)
+        check(
+            "promotion_diagnose_parent", parent_is_text(parent), "promotion_diagnose_text_channel"
+        )
+        if parent_is_text(parent):
+            for label, problem in channel_checks(parent, me, moderator):
+                check(label, problem is None, problem)
+    elif any(
+        getattr(config, name, 0)
+        for name in ("promotion_channel_id", "moderator_role_id", "contributor_role_id")
+    ):
+        check("promotion_diagnose_parent", False, "promotion_diagnose_partial")
     return report
