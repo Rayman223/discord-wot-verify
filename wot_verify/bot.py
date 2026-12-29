@@ -197,6 +197,8 @@ class VerifyBot(discord.Client):
                 step = "wg_clan"
                 tagged = await self.contact_nickname(row, nickname)
                 suffix = tagged[len(nickname) :]
+                # Later Discord failures are independent of this successful WG check.
+                self.store.record_verified_contact(discord_id)
 
             step = "player_role"
             role = self.role(member)
@@ -259,8 +261,11 @@ class VerifyBot(discord.Client):
         protected = nickname_limit(member)
         skipped = bool(protected) and without_birthday_candles(display_name(member)) != base
         if suffix:
-            # Track possible writes before Discord I/O, including ambiguous timeouts.
-            self.store.remember_tag(member.id, None if skipped else suffix, verified=True)
+            if skipped:
+                self.store.skip_contact_tag(member.id)
+            else:
+                # Track possible writes before Discord I/O, including ambiguous timeouts.
+                self.store.remember_tag(member.id, suffix)
         if protected:
             return None, skipped
         target = self.birthdays.prepare_nickname(row, base, current=member.nick)
@@ -350,6 +355,10 @@ class VerifyBot(discord.Client):
             raise ValueError("clan_player_required")
         role = self.contact_role(member)
         self.store.reserve_contact(discord_id, row["region"], membership[0])
+        self.store.record_verified_contact(discord_id)
+        if current is None:
+            # A timeout can leave the role assigned before we attempt any nickname edit.
+            self.store.skip_contact_tag(discord_id)
         try:
             await member.add_roles(role, reason="Verified clan contact")
         except discord.Forbidden:
@@ -395,6 +404,7 @@ class VerifyBot(discord.Client):
             if (
                 (has_role or (was_contact and contact is not None))
                 and not self.store.contact_tags(discord_id)
+                and discord_id not in self.store.skipped_contact_tags()
                 and member.nick
             ):
                 suffix = re.search(
@@ -529,6 +539,7 @@ class VerifyBot(discord.Client):
         if len(names) < len(rows):
             log.warning("Daily nickname check incomplete: %s/%s accounts", len(names), len(rows))
         guild = self.get_guild(self.config.guild_id)
+        skipped_tags = self.store.skipped_contact_tags()
         changed = []
         for row in rows:
             nickname = names.get(row["account_id"])
@@ -539,7 +550,13 @@ class VerifyBot(discord.Client):
             if nickname != row["nickname"].partition(" [")[0] or (
                 member
                 and not nickname_limit(member)
-                and without_birthday_candles(display_name(member)) != row["nickname"]
+                and (
+                    without_birthday_candles(display_name(member)) != row["nickname"]
+                    or (
+                        member.id in skipped_tags
+                        and any(role.id == self.config.clan_role_id for role in member.roles)
+                    )
+                )
             ):
                 changed.append(row)
         return changed

@@ -124,6 +124,7 @@ class Store:
     def unlink(self, discord_id):
         with self.db:
             self.db.execute("DELETE FROM clan_contacts WHERE discord_id=?", (discord_id,))
+            self.db.execute("DELETE FROM clan_tag_skips WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM challenges WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM links WHERE discord_id=?", (discord_id,))
             self._clear_sync_issues(discord_id)
@@ -157,15 +158,23 @@ class Store:
     def release_contact(self, discord_id):
         with self.db:
             self.db.execute("DELETE FROM clan_contacts WHERE discord_id=?", (discord_id,))
+            self.db.execute("DELETE FROM clan_tag_skips WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM clan_contact_notices WHERE discord_id=?", (discord_id,))
             self._clear_clan_review(discord_id)
 
-    def remember_tag(self, discord_id, suffix, *, verified=False):
+    def record_verified_contact(self, discord_id):
         with self.db:
-            if verified:
-                self._clear_clan_review(discord_id)
-                if suffix is None:  # Protected nickname, no new tag to track.
-                    return
+            self._clear_clan_review(discord_id)
+
+    def skip_contact_tag(self, discord_id):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO clan_tag_skips VALUES (?)", (discord_id,))
+
+    def skipped_contact_tags(self):
+        return {row[0] for row in self.db.execute("SELECT discord_id FROM clan_tag_skips")}
+
+    def remember_tag(self, discord_id, suffix):
+        with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix)
             )
@@ -185,6 +194,7 @@ class Store:
     def confirm_tag(self, discord_id, suffix):
         """Only the most recently confirmed Discord nickname remains managed."""
         with self.db:
+            self.db.execute("DELETE FROM clan_tag_skips WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM clan_tag_state WHERE discord_id=?", (discord_id,))
             self.db.execute("INSERT INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix))
             self._clear_clan_review(discord_id)

@@ -452,6 +452,10 @@ async def test_unknown_role_grant_keeps_slot_without_attempting_rename(bot):
         await client.claim_contact(10)
     assert client.store.contact(10)
     member.edit.assert_not_awaited()
+    member.roles.append(SimpleNamespace(id=3))
+    member.nick = "Player [ALT]"
+    assert await client.remove_contact(member.id)
+    member.edit.assert_not_awaited()
 
 
 async def test_queued_bot_role_event_does_not_strip_another_suffix(bot):
@@ -511,3 +515,52 @@ async def test_protected_clan_contact_keeps_role_and_checks_rank_without_trackin
         == "rank_lost"
     )
     member.edit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("protected", [True, False])
+async def test_removing_protected_claim_never_adopts_personal_suffix_after_restart(bot, protected):
+    client, member = bot
+    member.nick = "Player [ALT]"
+    member.guild.owner_id = member.id
+    await client.claim_contact(member.id)
+    client.store.close()
+    client.store = Store(client.config.database)
+    member.guild.owner_id = member.id if protected else 99
+    assert await client.remove_contact(member.id)
+    assert not client.store.contact_tags(member.id)
+    assert not client.store.skipped_contact_tags()
+    member.edit.assert_not_awaited()
+
+
+async def test_daily_check_applies_skipped_tag_after_hierarchy_change(bot, monkeypatch):
+    client, member = bot
+    monkeypatch.setattr("wot_verify.bot.asyncio.sleep", AsyncMock())
+    member.nick = "Player"
+    client.store.mark_synced(member.id, "Player")
+    member.guild.owner_id = member.id
+    await client.claim_contact(member.id)
+    client.get_guild = lambda _: SimpleNamespace(get_member=lambda _: member)
+    client.wg.nicknames = AsyncMock(return_value={100: "Player"})
+    await client.daily_sync()
+    member.edit.assert_not_awaited()
+    member.guild.owner_id = 99
+    await client.daily_sync()
+    assert member.edit.await_args.kwargs["nick"] == "Player [TAG]"
+    assert client.store.contact_tags(member.id) == [" [TAG]"]
+    assert not client.store.skipped_contact_tags()
+
+
+async def test_rank_recovery_before_role_error_allows_new_rank_loss_alert(bot):
+    client, member = bot
+    await client.claim_contact(member.id)
+    client.audit.emit = AsyncMock()
+    client.store.record_clan_review(member.id, "rank_lost")
+    client.sync_visitor_role = AsyncMock(side_effect=TimeoutError())
+    with pytest.raises(TimeoutError):
+        await client.sync(client.store.get(member.id))
+    assert not client.store.db.execute("SELECT * FROM clan_sync_reviews").fetchall()
+    assert client.store.db.execute("SELECT reason FROM sync_issues").fetchone()[0] == "visitor_role"
+    client.wg.clan_membership.return_value = (42, "private", "TAG")
+    with pytest.raises(ValueError, match="clan_review"):
+        await client.sync(client.store.get(member.id))
+    client.audit.emit.assert_awaited_once_with("clan_review", member.id)

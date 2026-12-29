@@ -262,6 +262,23 @@ async def test_contact_review_takes_priority_over_visitor_retry_after_import(env
     assert "/resync" not in card
 
 
+async def test_imported_owner_missing_contact_tag_still_requires_reservation_review(env):
+    member = env.add(name="Player", roles=(2, 3))
+    env.guild.owner_id = member.id
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    await inspection.apply()
+    assert env.bot.store.get(member.id)["account_id"] == 100
+    assert env.bot.store.contact(member.id) is None
+    assert inspection.metrics["role_without_reservation"] == 1
+    assert inspection.metrics["tag_mismatch"] == 0
+    card = ReportView(env.bot, {}, inspection, applying=True).pages[-1]
+    assert env.bot.t("metric_role_without_reservation") in card
+    assert env.bot.t("admin_check_reservation") in card
+    assert env.bot.t("admin_no_errors") not in card
+    member.edit.assert_not_awaited()
+
+
 @pytest.mark.parametrize("visitor", [False, True])
 async def test_imported_owner_keeps_display_name_and_real_visitor_error(env, visitor):
     member = env.add(name="player", roles=(2, 4) if visitor else (2,))

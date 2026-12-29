@@ -62,7 +62,7 @@ def test_migrations_restart_and_monthly_due(tmp_path):
     db.close()
     db = Store(path)
     assert db.get(1)["nickname"] == "NewName"
-    assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 14
+    assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 15
     with pytest.raises(sqlite3.IntegrityError):
         db.db.execute("INSERT INTO links VALUES (2, 'eu', 10, 'Duplicate', 0)")
     db.close()
@@ -78,7 +78,7 @@ def test_signed_channel_and_legacy_links(store):
     assert states.consume_details(legacy) == (456, 0)
 
 
-@pytest.mark.parametrize("version", [4, 11, 12, 13])
+@pytest.mark.parametrize("version", [4, 11, 12, 13, 14])
 def test_upgrade_existing_database_preserves_links_and_is_idempotent(tmp_path, version):
     from pathlib import Path
 
@@ -107,7 +107,8 @@ def test_upgrade_existing_database_preserves_links_and_is_idempotent(tmp_path, v
     for _ in range(2):
         db = Store(path)
         assert db.get(7)["synced_at"] == 123
-        assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 14
+        assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 15
+        assert not db.skipped_contact_tags()
         if version == 13:
             assert {row["discord_id"] for row in db.sync_batches("eu")[0]} == {7, 8}
             assert [tuple(r) for r in db.db.execute("SELECT * FROM sync_issues")] == [

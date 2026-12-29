@@ -565,7 +565,7 @@ def error_cards(bot, inspection, *, styled=False):
             reasons.append("contact_without_player")
         if (
             member
-            and (stored or reasons)
+            and (linked or reasons)
             and has_contact != reserved
             and "unsafe_role" not in reasons
         ):
