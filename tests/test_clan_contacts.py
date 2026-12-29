@@ -105,7 +105,7 @@ async def test_contact_review_preserves_reservation_and_alerts_once(bot, members
     assert not client.store.db.execute("SELECT * FROM audit_failures").fetchall()
     issue = client.store.db.execute("SELECT * FROM clan_sync_reviews").fetchone()
     assert issue["clan_reason"] == reason
-    assert client.store.due()
+    assert client.store.sync_batches("eu")[0]
     client.wg.clan_membership.side_effect = ValueError("wg_error")
     with pytest.raises(ValueError, match="wg_error"):
         await client.sync(client.store.get(10))
@@ -490,3 +490,24 @@ def test_unique_contact_survives_restart_and_can_be_released(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+async def test_protected_clan_contact_keeps_role_and_checks_rank_without_tracking_unwritten_tag(
+    bot,
+):
+    client, member = bot
+    member.guild.owner_id = member.id
+    assert await client.claim_contact(10)
+    member.add_roles.assert_awaited_once()
+    assert client.store.contact(10)["clan_id"] == 42
+    assert await client.sync(client.store.get(10))
+    assert client.store.get(10)["synced_at"] > 0
+    assert client.store.contact_tags(10) == []
+    client.wg.clan_membership.return_value = (42, "private", "TAG")
+    with pytest.raises(ValueError, match="clan_review"):
+        await client.sync(client.store.get(10))
+    assert (
+        client.store.db.execute("SELECT clan_reason FROM clan_sync_reviews").fetchone()[0]
+        == "rank_lost"
+    )
+    member.edit.assert_not_awaited()

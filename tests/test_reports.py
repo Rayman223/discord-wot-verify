@@ -148,7 +148,7 @@ async def test_status_missing_role_and_blocked_nickname(env):
     report = await status_report(bot, 7)
     assert bot.t("status_never") in values(report)
     assert bot.t("status_resync_hint") in report.description
-    assert bot.t("status_nickname_blocked") in report.description
+    assert bot.t("status_nickname_unchanged") in report.description
 
 
 async def test_status_keeps_candles_visible_without_reporting_nickname_error(env):
@@ -321,7 +321,7 @@ async def test_status_pending_cleanup_and_server_owner(env):
     member.guild.owner_id = member.id
     report = await status_report(bot, 7)
     assert bot.t("status_tag_pending") in report.description
-    assert bot.t("status_nickname_blocked") in report.description
+    assert bot.t("status_nickname_unchanged") in report.description
     assert bot.store.contact_tags(7) == [" [OLD]"]
 
 

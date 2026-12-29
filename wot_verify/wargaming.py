@@ -313,6 +313,23 @@ class Wargaming:
             raise ValueError("wg_error")
         return clan_id, entry["role"], tag
 
+    async def nicknames(self, account_ids):
+        """Return confirmed names keyed by the requested IDs, omitting unavailable entries."""
+        names = {}
+        for group in batched(dict.fromkeys(account_ids), BATCH_SIZE):
+            try:
+                data = await self.request(
+                    "account/info", account_id=",".join(map(str, group)), fields="nickname"
+                )
+            except ValueError:
+                continue
+            for account_id in group:
+                try:
+                    names[account_id] = self.parse_nickname(data, account_id)
+                except ValueError:
+                    pass
+        return names
+
     async def lookup(self, names, account_ids, *, clan_ids=()):
         """Group public lookups, with the same shared request limiter as single calls.
 
@@ -347,18 +364,7 @@ class Wargaming:
                 result.searches.update(matches)
             except ValueError:
                 pass
-        for group in batched(linked_ids, BATCH_SIZE):
-            try:
-                data = await self.request(
-                    "account/info", account_id=",".join(map(str, group)), fields="nickname"
-                )
-            except ValueError:
-                continue
-            for account_id in group:
-                try:
-                    result.nicknames[account_id] = self.parse_nickname(data, account_id)
-                except ValueError:
-                    pass
+        result.nicknames = await self.nicknames(linked_ids)
         ids = list(
             dict.fromkeys(
                 [

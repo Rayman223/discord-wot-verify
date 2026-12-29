@@ -31,9 +31,8 @@ DISCORD_IO_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 class SyncReview(ValueError):
     """Expected restriction with a public translation key and a fixed diagnostic code."""
 
-    def __init__(self, message, kind, reason):
+    def __init__(self, message, reason):
         super().__init__(message)
-        self.kind = kind
         self.reason = reason
 
 
@@ -80,10 +79,10 @@ class LoginView(discord.ui.View):
             return await interaction.followup.send(self.bot.t("wrong_server"), ephemeral=True)
         try:
             async with self.bot.lock:
-                await self.bot.claim_contact(
+                skipped = await self.bot.claim_contact(
                     interaction.user.id, channel_id=getattr(interaction, "channel_id", 0)
                 )
-            message = self.bot.t("clan_success")
+            message = self.bot.t("clan_success_unchanged" if skipped else "clan_success")
         except ValueError as exc:
             message = self.bot.t(str(exc))
         except DISCORD_IO_ERRORS:
@@ -149,14 +148,14 @@ class VerifyBot(discord.Client):
         guild = discord.Object(id=self.config.guild_id)
         self.tree.copy_global_to(guild=guild)
         await self.tree.sync(guild=guild)
-        self.monthly_sync.start()
+        self.daily_sync.start()
         self.birthday_dates.start()
         self.birthday_jobs.start()
 
     async def close(self):
-        for loop in (self.monthly_sync, self.birthday_dates, self.birthday_jobs):
+        for loop in (self.daily_sync, self.birthday_dates, self.birthday_jobs):
             loop.cancel()
-        for loop in (self.monthly_sync, self.birthday_dates, self.birthday_jobs):
+        for loop in (self.daily_sync, self.birthday_dates, self.birthday_jobs):
             task = loop.get_task()
             if task:
                 try:
@@ -188,6 +187,8 @@ class VerifyBot(discord.Client):
         try:
             member = await self.member(discord_id)
             step = "wg_nickname"
+            if row["region"] != self.config.region:
+                raise ValueError("wg_error")
             nickname = await self.wg.nickname(row["account_id"])
             suffix = ""
             if self.store.contact(discord_id) and any(
@@ -196,7 +197,6 @@ class VerifyBot(discord.Client):
                 step = "wg_clan"
                 tagged = await self.contact_nickname(row, nickname)
                 suffix = tagged[len(nickname) :]
-                self.store.remember_tag(discord_id, suffix, verified=True)
 
             step = "player_role"
             role = self.role(member)
@@ -205,14 +205,13 @@ class VerifyBot(discord.Client):
             step = "visitor_role"
             await self.sync_visitor_role(member, player=True)
             step = "nickname"
-            await self.sync_nickname(row, member, nickname, suffix)
+            return await self.sync_nickname(row, member, nickname, suffix)
         except SyncReview as exc:
-            changed = self.store.record_sync_review(discord_id, exc.kind, exc.reason)
+            changed = self.store.record_clan_review(discord_id, exc.reason)
             if changed:
                 log.info("Sync limited: member=%s reason=%s", discord_id, exc.reason)
-                if exc.kind == "clan":
-                    event = "clan_name_long" if exc.reason == "clan_name_long" else "clan_review"
-                    await self.audit.emit(event, discord_id)
+                event = "clan_name_long" if exc.reason == "clan_name_long" else "clan_review"
+                await self.audit.emit(event, discord_id)
             raise
         except (*DISCORD_IO_ERRORS, ValueError) as exc:
             if step == "member" and isinstance(exc, discord.NotFound) and exc.code in (0, 10007):
@@ -256,40 +255,44 @@ class VerifyBot(discord.Client):
         elif not player and not has_visitor:
             await member.add_roles(role, reason="Visitor role restored after player role removal")
 
-    def nickname_update(self, row, member, base):
+    def nickname_update(self, row, member, base, suffix):
+        protected = nickname_limit(member)
+        skipped = bool(protected) and without_birthday_candles(display_name(member)) != base
+        if suffix:
+            # Track possible writes before Discord I/O, including ambiguous timeouts.
+            self.store.remember_tag(member.id, None if skipped else suffix, verified=True)
+        if protected:
+            return None, skipped
         target = self.birthdays.prepare_nickname(row, base, current=member.nick)
         current = display_name(member)
         # Never create a server nickname just to strip personal candles.
         if not self.birthdays.enabled or (member.nick is None and target == base):
             current = without_birthday_candles(current)
-        return target if current != target else None
+        return (target if current != target else None), False
 
     async def sync_nickname(self, row, member, nickname, suffix):
         await self.birthdays.collect([row])
-        target = self.nickname_update(row, member, nickname + suffix)
+        target, skipped = self.nickname_update(row, member, nickname + suffix, suffix)
         try:
             if target is not None:
-                if limit := nickname_limit(member):
-                    # The birthday job handles decorations independently of identity sync.
-                    if without_birthday_candles(display_name(member)) != nickname + suffix:
-                        raise SyncReview("nickname_blocked", "discord", limit)
-                else:
-                    await member.edit(nick=target, reason="Wargaming nickname synchronization")
-        except (*DISCORD_IO_ERRORS, SyncReview):
+                await member.edit(nick=target, reason="Wargaming nickname synchronization")
+        except DISCORD_IO_ERRORS:
             await self.notices.send(row, nickname_pending=True)
             if suffix:
                 await self.notices.send(
                     row, contact=True, nickname_pending=True, clan_tag=suffix[2:-1]
                 )
             raise
-        if suffix:
-            self.store.confirm_tag(member.id, suffix)
-        else:
-            self.store.clear_tags(member.id)
+        if not skipped:
+            if suffix:
+                self.store.confirm_tag(member.id, suffix)
+            else:
+                self.store.clear_tags(member.id)
         self.store.mark_synced(member.id, nickname + suffix)
         await self.notices.send(row)
         if suffix:
             await self.notices.send(row, contact=True, clan_tag=suffix[2:-1])
+        return skipped
 
     def contact_role(self, member):
         role_id = getattr(self.config, "clan_role_id", 0)
@@ -312,12 +315,12 @@ class VerifyBot(discord.Client):
         if membership is None or (
             contact and (contact["region"], contact["clan_id"]) != (row["region"], membership[0])
         ):
-            raise SyncReview("clan_review", "clan", "clan_changed")
+            raise SyncReview("clan_review", "clan_changed")
         if membership[1] not in CONTACT_RANKS:
-            raise SyncReview("clan_review", "clan", "rank_lost")
+            raise SyncReview("clan_review", "rank_lost")
         result = f"{nickname} [{membership[2]}]"
         if len(result) > 32:
-            raise SyncReview("clan_name_long", "clan", "clan_name_long")
+            raise SyncReview("clan_name_long", "clan_name_long")
         return result
 
     async def claim_contact(self, discord_id, *, channel_id=0):
@@ -329,6 +332,8 @@ class VerifyBot(discord.Client):
         row = self.store.get(discord_id)
         if row is None:
             raise ValueError("clan_not_linked")
+        if row["region"] != self.config.region:
+            raise ValueError("wg_error")
         membership = await self.wg.clan_membership(row["account_id"])
         if membership is None or membership[1] not in CONTACT_RANKS:
             raise ValueError("clan_ineligible")
@@ -336,7 +341,8 @@ class VerifyBot(discord.Client):
         if current and (current["region"], current["clan_id"]) != (row["region"], membership[0]):
             raise ValueError("clan_review")
         nickname = await self.wg.nickname(row["account_id"])
-        nickname = f"{nickname} [{membership[2]}]"
+        suffix = f" [{membership[2]}]"
+        nickname += suffix
         if len(nickname) > 32:
             raise ValueError("clan_name_long")
         member = await self.member(discord_id)
@@ -351,21 +357,22 @@ class VerifyBot(discord.Client):
                 self.store.release_contact(discord_id)
             raise
         # On timeout/unknown Discord result, keep the reservation to prevent duplicates.
-        self.store.remember_tag(discord_id, f" [{membership[2]}]", verified=True)
         self.store.queue_contact_notice(
             discord_id, row["region"], row["account_id"], membership[0], membership[2], channel_id
         )
         if current is None:
             await self.audit.emit("contact_added", discord_id)
         try:
-            target = self.nickname_update(row, member, nickname)
+            target, skipped = self.nickname_update(row, member, nickname, suffix)
             if target is not None:
                 await member.edit(nick=target, reason="Clan contact nickname")
         except DISCORD_IO_ERRORS:
             await self.notices.send(row, contact=True, nickname_pending=True)
             raise ValueError("clan_nickname_error") from None
-        self.store.confirm_tag(discord_id, f" [{membership[2]}]")
+        if not skipped:
+            self.store.confirm_tag(discord_id, suffix)
         await self.notices.send(row, contact=True)
+        return skipped
 
     async def remove_contact(self, discord_id, member=None, *, was_contact=False):
         contact = self.store.contact(discord_id)
@@ -406,6 +413,8 @@ class VerifyBot(discord.Client):
             for suffix in self.store.contact_tags(discord_id):
                 nickname = without_managed_tag(current, suffix)
                 if nickname is not None:
+                    if nickname_limit(member):
+                        return False
                     try:
                         await member.edit(
                             nick=nickname or None,
@@ -478,7 +487,8 @@ class VerifyBot(discord.Client):
             await member.remove_roles(self.role(member), reason="Wargaming account unlinked")
             await self.sync_visitor_role(member, player=False)
             try:
-                await self.birthdays.cleanup(member, refresh=True)
+                candles_removed = await self.birthdays.cleanup(member, refresh=True)
+                cleaned = cleaned and candles_removed
             except DISCORD_IO_ERRORS:
                 cleaned = False
                 log.warning("Birthday cleanup pending for Discord member %s", discord_id)
@@ -511,23 +521,50 @@ class VerifyBot(discord.Client):
             except discord.HTTPException:
                 pass
 
+    async def changed_nicknames(self, rows):
+        # The full sync already checks every overdue link. Batch the remaining EU accounts.
+        if not rows:
+            return []
+        names = await self.wg.nicknames([row["account_id"] for row in rows])
+        if len(names) < len(rows):
+            log.warning("Daily nickname check incomplete: %s/%s accounts", len(names), len(rows))
+        guild = self.get_guild(self.config.guild_id)
+        changed = []
+        for row in rows:
+            nickname = names.get(row["account_id"])
+            if nickname is None:
+                continue
+            member = guild.get_member(row["discord_id"]) if guild else None
+            # Stored contact names can include a tag. Recheck the clan in sync().
+            if nickname != row["nickname"].partition(" [")[0] or (
+                member
+                and not nickname_limit(member)
+                and without_birthday_candles(display_name(member)) != row["nickname"]
+            ):
+                changed.append(row)
+        return changed
+
     @tasks.loop(hours=24)
-    async def monthly_sync(self):
-        for row in self.store.due():
+    async def daily_sync(self):
+        due, recent = self.store.sync_batches(self.config.region)
+        changed = await self.changed_nicknames(recent)
+        log.info("Daily sync: scheduled=%s nickname_changes=%s", len(due), len(changed))
+        for row in due + changed:
             async with self.lock:
-                # Another command may have completed or deferred this sync while we waited.
-                current = self.store.due_link(row["discord_id"])
-                if current is None:
+                # A command may have unlinked, replaced or refreshed this account during lookup.
+                current = self.store.get(row["discord_id"])
+                if current != row:
                     continue
                 try:
+                    # Re-read WG by immutable ID and fetch the actual member before writing.
                     await self.sync(current)
                 except (*DISCORD_IO_ERRORS, ValueError):
                     # sync() already records the outcome for all entry points.
                     pass
             await asyncio.sleep(1)
 
-    @monthly_sync.before_loop
-    async def before_monthly(self):
+    @daily_sync.before_loop
+    async def before_daily(self):
         await self.wait_until_ready()
 
     @tasks.loop(minutes=15)
@@ -641,8 +678,10 @@ class VerifyBot(discord.Client):
                 row = self.store.get(interaction.user.id)
                 if row is None:
                     raise ValueError("not_linked")
-                await self.sync(row)
-            await interaction.followup.send(self.t("synced"), ephemeral=True)
+                skipped = await self.sync(row)
+            await interaction.followup.send(
+                self.t("synced_unchanged" if skipped else "synced"), ephemeral=True
+            )
 
         @self.tree.command(description=self.t("command_unlink"))
         @app_commands.guild_only()

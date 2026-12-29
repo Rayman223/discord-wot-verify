@@ -164,7 +164,7 @@ async def test_departed_member_does_not_alert_and_keeps_link(bot, caplog, monkey
         with pytest.raises(discord.NotFound):
             await bot.sync(bot.store.get(1))
     monkeypatch.setattr("wot_verify.bot.asyncio.sleep", AsyncMock())
-    await bot.monthly_sync()
+    await bot.daily_sync()
     assert not caplog.records
     bot.audit.emit.assert_not_awaited()
     assert bot.store.get(1) is not None
@@ -173,7 +173,9 @@ async def test_departed_member_does_not_alert_and_keeps_link(bot, caplog, monkey
 
 
 @pytest.mark.parametrize("reason", ["owner", "hierarchy"])
-async def test_nickname_limit_defers_automatic_sync_only(bot, reason, caplog):
+async def test_nickname_limit_succeeds_and_rechecks_after_hierarchy_change(
+    bot, reason, caplog, monkeypatch
+):
     bot.store.link(1, "eu", 10, "Player")
     bot.store.sync_failure_notice(1, 100000)
     bot.audit.emit = AsyncMock()
@@ -195,23 +197,83 @@ async def test_nickname_limit_defers_automatic_sync_only(bot, reason, caplog):
         nickname=AsyncMock(return_value="Player"),
         creation_dates=AsyncMock(return_value={10: 1352203200}),
     )
-    with pytest.raises(ValueError, match="nickname_blocked"):
-        await bot.sync(bot.store.get(1))
+    bot.wg.nicknames = AsyncMock(return_value={10: "Player"})
+    bot.get_guild = lambda _: SimpleNamespace(get_member=lambda _: member)
+    monkeypatch.setattr("wot_verify.bot.asyncio.sleep", AsyncMock())
+    assert await bot.sync(bot.store.get(1))
     assert not caplog.records
-    assert bot.store.get(1)["synced_at"] == 0
-    assert not bot.store.due()
-    assert not bot.store.db.execute("SELECT * FROM audit_failures").fetchall()
-    issue = bot.store.db.execute("SELECT * FROM sync_issues").fetchone()
-    assert (issue["kind"], issue["reason"]) == ("discord", reason)
-    bot.audit.emit.assert_not_awaited()
-    await bot.monthly_sync()
-    bot.member.assert_awaited_once()
-    member.display_name = "Player"
-    await bot.sync(bot.store.get(1))
     assert bot.store.get(1)["synced_at"] > 0
+    assert not bot.store.sync_batches("eu")[0]
+    assert not bot.store.db.execute("SELECT * FROM audit_failures").fetchall()
     assert not bot.store.db.execute("SELECT * FROM sync_issues").fetchall()
+    bot.audit.emit.assert_not_awaited()
+    await bot.daily_sync()
+    bot.member.assert_awaited_once()
     member.edit.assert_not_awaited()
     member.add_roles.assert_not_awaited()
+    member.guild.owner_id = 2
+    member.top_role = 10
+    await bot.daily_sync()
+    assert member.edit.await_args.kwargs["nick"] == "Player"
+
+
+@pytest.mark.parametrize("contact", [True, False])
+async def test_daily_check_updates_recent_game_rename_by_id(bot, monkeypatch, contact):
+    monkeypatch.setattr("wot_verify.bot.asyncio.sleep", AsyncMock())
+    bot.config.clan_role_id = 789
+    tag = " [EU]" if contact else ""
+    bot.store.link(1, "eu", 10, "Old")
+    bot.store.mark_synced(1, "Old" + tag)
+    roles = [SimpleNamespace(id=456)]
+    if contact:
+        bot.store.reserve_contact(1, "eu", 42)
+        roles.append(SimpleNamespace(id=789))
+    member = SimpleNamespace(id=1, nick="Old" + tag, roles=roles, edit=AsyncMock())
+    bot.get_guild = lambda _: SimpleNamespace(get_member=lambda _: member)
+    bot.member = AsyncMock(return_value=member)
+    bot.role = lambda _: "role"
+    bot.wg = SimpleNamespace(
+        nicknames=AsyncMock(return_value={10: "New"}),
+        nickname=AsyncMock(return_value="New"),
+        clan_membership=AsyncMock(return_value=(42, "commander", "EU")),
+        creation_dates=AsyncMock(return_value={}),
+    )
+    await bot.daily_sync()
+    bot.wg.nicknames.assert_awaited_once_with([10])
+    bot.wg.nickname.assert_awaited_once_with(10)
+    if contact:
+        bot.wg.clan_membership.assert_awaited_once_with(10)
+        assert bot.store.contact_tags(1) == [tag]
+    assert member.edit.await_args.kwargs["nick"] == "New" + tag
+    assert bot.store.get(1)["nickname"] == "New" + tag
+    assert bot.store.get(1)["account_id"] == 10
+    member.nick = "New" + tag + " 🕯️"
+    await bot.daily_sync()
+    bot.member.assert_awaited_once()
+    member.edit.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["missing", "relinked", "unchanged"])
+async def test_daily_check_ignores_unconfirmed_or_stale_names(bot, case):
+    bot.store.link(1, "eu", 10, "Old")
+    bot.store.mark_synced(1, "Old")
+    bot.store.link(2, "com", 20, "Other")
+    bot.store.mark_synced(2, "Other")
+    bot.member = AsyncMock()
+
+    async def lookup(ids):
+        assert ids == [10]
+        if case == "relinked":
+            bot.store.unlink(1)
+            bot.store.link(1, "eu", 30, "Replacement")
+            bot.store.mark_synced(1, "Replacement")
+            return {10: "New"}
+        return {} if case == "missing" else {10: "Old"}
+
+    bot.wg = SimpleNamespace(nicknames=lookup)
+    await bot.daily_sync()
+    bot.member.assert_not_awaited()
+    assert bot.store.get(1)["account_id"] == (30 if case == "relinked" else 10)
 
 
 async def test_technical_error_logs_only_step_and_numeric_discord_details(bot, caplog):
@@ -227,7 +289,7 @@ async def test_technical_error_logs_only_step_and_numeric_discord_details(bot, c
     assert "PRIVATE" not in str(list(bot.store.db.iterdump()))
     issue = bot.store.db.execute("SELECT * FROM sync_issues").fetchone()
     assert (issue["kind"], issue["reason"]) == ("technical", "member")
-    assert bot.store.due()
+    assert bot.store.sync_batches("eu")[0]
 
 
 async def test_not_found_during_role_update_still_alerts(bot):
@@ -250,3 +312,25 @@ async def test_not_found_during_role_update_still_alerts(bot):
         with pytest.raises(discord.NotFound):
             await bot.sync(bot.store.get(1))
     bot.audit.emit.assert_awaited_once_with("sync_failed", 1)
+
+
+async def test_resync_still_refreshes_immediately_without_waiting_for_daily_job(bot):
+    bot.store.link(1, "eu", 10, "Old")
+    bot.store.mark_synced(1, "Old")
+    bot.wg = SimpleNamespace(
+        nickname=AsyncMock(return_value="New"), creation_dates=AsyncMock(return_value={})
+    )
+    bot.role = lambda _: "role"
+    member = SimpleNamespace(id=1, roles=[SimpleNamespace(id=456)], nick="Old", edit=AsyncMock())
+    bot.member = AsyncMock(return_value=member)
+    interaction = SimpleNamespace(user=member, response=AsyncMock(), followup=AsyncMock())
+    command = bot.tree.get_command("resync")
+    await command.callback(interaction)
+    member.edit.assert_awaited_once()
+    assert member.edit.await_args.kwargs["nick"] == "New"
+    interaction.followup.send.assert_awaited_once_with(bot.t("synced"), ephemeral=True)
+    member.guild = SimpleNamespace(owner_id=1)
+    interaction.followup.send.reset_mock()
+    await command.callback(interaction)
+    member.edit.assert_awaited_once()
+    interaction.followup.send.assert_awaited_once_with(bot.t("synced_unchanged"), ephemeral=True)

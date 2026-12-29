@@ -263,7 +263,7 @@ async def test_contact_review_takes_priority_over_visitor_retry_after_import(env
 
 
 @pytest.mark.parametrize("visitor", [False, True])
-async def test_imported_owner_with_case_mismatch_needs_manual_rename(env, visitor):
+async def test_imported_owner_keeps_display_name_and_real_visitor_error(env, visitor):
     member = env.add(name="player", roles=(2, 4) if visitor else (2,))
     env.guild.owner_id = member.id
     env.accounts["player"] = (100, "Player")
@@ -273,10 +273,11 @@ async def test_imported_owner_with_case_mismatch_needs_manual_rename(env, visito
     assert env.bot.t("admin_check_identity") in report_lines(env.bot, {}, inspection)[-1]
     await inspection.apply()
     assert env.bot.store.get(member.id)["nickname"] == "Player"
-    card = report_lines(env.bot, {}, inspection, applying=True)[-1]
-    assert env.bot.t("sync_owner") in card
-    action = "admin_check_visitor_blocked" if visitor else "admin_check_nickname"
-    assert card.strip().endswith(env.bot.t(action))
+    lines = report_lines(env.bot, {}, inspection, applying=True)
+    assert any(env.bot.t("sync_owner") in line for line in lines)
+    assert inspection.metrics["nickname_mismatch"] == 0
+    action = "admin_check_visitor" if visitor else "admin_no_errors"
+    assert lines[-1].strip().endswith(env.bot.t(action))
     member.edit.assert_not_awaited()
 
 
@@ -414,14 +415,14 @@ async def test_stats_timeout_before_wg_check_does_not_suggest_resync(env):
     env.guild.owner_id = member.id
     store = env.bot.store
     store.link(7, "eu", 100, "Player")
-    store.record_sync_review(7, "discord", "owner")
+    store.sync_failure_notice(7, 100000, "wg_nickname")
     before = list(store.db.iterdump())
     env.bot.wg.lookup.side_effect = TimeoutError
     await env.bot.tree.get_command("stats").callback(env.interaction)
     final = env.interaction.followup.send.return_value.edit.call_args.kwargs
     assert env.bot.t("admin_partial") in final["content"]
     card = final["view"].pages[-1]
-    assert "Old" in card and env.bot.t("sync_owner") in card
+    assert "Old" in card and env.bot.t("sync_wg_nickname") in card
     assert env.bot.t("admin_check_again") in card
     assert "/resync" not in card
     assert list(store.db.iterdump()) == before
@@ -633,7 +634,7 @@ async def test_absence_does_not_resolve_clan_review_during_wg_outage(env):
     store = env.bot.store
     store.link(99, "eu", 200, "Departed")
     store.reserve_contact(99, "eu", 42)
-    store.record_sync_review(99, "clan", "rank_lost")
+    store.record_clan_review(99, "rank_lost")
     with pytest.raises(discord.NotFound):
         await env.bot.sync(store.get(99))
     env.bot.wg.clan_membership.side_effect = ValueError("wg_error")
@@ -1019,8 +1020,7 @@ async def test_report_groups_stored_outcomes_and_current_anomalies(env):
             member.nick = "Contact [TAG]"
             env.clans[102] = (42, "private", "TAG")
             store.reserve_contact(2, "eu", 42)
-    store.record_sync_review(1, "discord", "owner")
-    store.record_sync_review(2, "clan", "rank_lost")
+    store.record_clan_review(2, "rank_lost")
     store.sync_failure_notice(3, 10, "visitor_role")
     with store.db:
         store.db.execute("INSERT INTO audit_failures VALUES (4, 86, 0)")
@@ -1028,42 +1028,61 @@ async def test_report_groups_stored_outcomes_and_current_anomalies(env):
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
     local = local_statistics(store, 4_000_000)
-    assert local["sync_discord"] == local["sync_clan"] == local["sync_technical"] == 1
-    assert local["failures"] == 2 and local["due"] == 3
+    assert local["sync_clan"] == local["sync_technical"] == 1
+    assert local["failures"] == 2 and local["due"] == 4
     view = ReportView(env.bot, local, inspection)
     view.index = len(view.pages) - 1
     assert view.embed().title == env.bot.t("admin_errors_title")
-    contact, legacy, owner, player = view.embed().description.strip().split("\n\n")
+    contact, legacy, player = view.embed().description.strip().split("\n\n")
     assert env.bot.t("admin_check_contact") in contact
     assert contact.count(env.bot.t("metric_rank_lost")) == 1
     assert env.bot.t("admin_sync_legacy").format(count=86) in legacy
-    assert env.bot.t("sync_owner") in owner and env.bot.t("admin_check_nickname") in owner
-    assert "• " + env.bot.t("metric_nickname_mismatch") in owner
+    assert "🔴 **" + env.bot.t("admin_sync_legacy").format(count=86) + "**" in legacy
+    assert (
+        "🔴 **" + env.bot.t("admin_sync_clan").format(detail=env.bot.t("metric_rank_lost")) + "**"
+        in contact
+    )
+    assert "🔴 **" + env.bot.t("metric_sync_technical") + ": 1**" in view.pages[0]
+    assert env.bot.t("sync_owner") in view.pages[0]
+    assert inspection.metrics["nickname_mismatch"] == inspection.metrics["desynchronized"] == 0
+    assert view.embed().color == discord.Color.red()
     assert env.bot.t("sync_visitor_role") in player and env.bot.t("admin_check_logs") in player
     assert list(store.db.iterdump()) == before
 
 
-async def test_active_deferral_visible_during_wg_failure_until_deadline(env, monkeypatch):
-    env.add()
+async def test_stats_highlights_only_anomalies_in_summary_and_player_cards(env):
+    member = env.add(name="Player")
+    member.nick = "Old"
     store = env.bot.store
     store.link(7, "eu", 100, "Player")
-    start = 4_000_000
-    monkeypatch.setattr("wot_verify.store.time.time", lambda: start)
-    store.record_sync_review(7, "discord", "owner")
-    store.sync_failure_notice(7, start + 1, "wg_nickname")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    local = local_statistics(store, 4_000_000)
+    view = ReportView(env.bot, local, inspection)
+    summary, details = view.pages
+    assert view.embed().color == discord.Color.red()
+    for key in ("nickname_mismatch", "desynchronized"):
+        label = env.bot.t("metric_" + key)
+        assert f"🔴 **{label}: 1**" in summary.splitlines()
+        assert f"🔴 **• {label}**" in details.splitlines()
+    for key, value in (("links", 1), ("due", 1), ("rank_lost", 0), ("sync_technical", 0)):
+        assert f"{env.bot.t('metric_' + key)}: {value}" in summary.splitlines()
+    assert "→ " + env.bot.t("admin_check_resync") in details
+    assert "🔴" not in "\n".join(report_lines(env.bot, local, inspection))
+    member.edit.assert_not_awaited()
+
+
+async def test_owner_with_wg_failure_still_shows_technical_error(env):
+    env.guild.owner_id = env.add().id
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.sync_failure_notice(7, 100000, "wg_nickname")
     env.bot.wg.nickname.side_effect = ValueError("wg_error")
-    deadline = start + 30 * 86400
-    for now in (deadline - 1, deadline):
-        local = local_statistics(store, now)
-        inspection = Inspection(env.bot, now=now)
-        await inspection.scan(env.guild)
-        card = report_lines(env.bot, local, inspection)[-1]
-        assert local["sync_technical"] == 1
-        assert local["sync_discord"] == int(now < deadline)
-        assert local["due"] == int(now >= deadline)
-        assert env.bot.t("sync_wg_nickname") in card
-        retry = env.bot.t("admin_sync_retry").format(timestamp=deadline)
-        assert (retry in card) == (now < deadline)
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("sync_wg_nickname") in card
+    assert env.bot.t("metric_wg_unknown") in card
 
 
 async def test_clan_review_survives_technical_failure_and_preserves_alert_cooldown(env):
@@ -1074,7 +1093,7 @@ async def test_clan_review_survives_technical_failure_and_preserves_alert_cooldo
     now = 4_000_000
     assert not store.sync_failure_notice(7, now, "wg_clan")
     assert store.sync_failure_notice(7, now, "wg_clan")
-    assert store.record_sync_review(7, "clan", "rank_lost")
+    assert store.record_clan_review(7, "rank_lost")
     assert local_statistics(store, now)["failures"] == 0
     assert not store.sync_failure_notice(7, now + 1, "wg_clan")
     assert not store.sync_failure_notice(7, now + 2, "wg_clan")
@@ -1086,8 +1105,8 @@ async def test_clan_review_survives_technical_failure_and_preserves_alert_cooldo
     assert env.bot.t("metric_rank_lost") in card
     assert env.bot.t("sync_wg_clan") in card
     assert store.sync_failure_notice(7, now + 86400, "wg_clan")
-    assert not store.record_sync_review(7, "clan", "rank_lost")
-    assert store.record_sync_review(7, "clan", "clan_changed")
+    assert not store.record_clan_review(7, "rank_lost")
+    assert store.record_clan_review(7, "clan_changed")
     store.release_contact(7)
     assert local_statistics(store, now + 86400)["sync_clan"] == 0
     assert report_lines(env.bot, {}, Inspection(env.bot))[-1] == env.bot.t("admin_no_errors")
@@ -1099,7 +1118,7 @@ async def test_current_clan_problem_takes_priority_over_saved_length_issue(env, 
     store = env.bot.store
     store.link(7, "eu", 100, "Player")
     store.reserve_contact(7, "eu", 42)
-    store.record_sync_review(7, "clan", "clan_name_long")
+    store.record_clan_review(7, "clan_name_long")
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
     card = report_lines(env.bot, {}, inspection)[-1]
@@ -1115,7 +1134,7 @@ async def test_live_length_issue_keeps_last_reported_rank_separate(env):
     store = env.bot.store
     store.link(7, "eu", 100, name)
     store.reserve_contact(7, "eu", 42)
-    store.record_sync_review(7, "clan", "rank_lost")
+    store.record_clan_review(7, "rank_lost")
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
     assert inspection.metrics["rank_lost"] == 0
@@ -1134,7 +1153,7 @@ async def test_oversized_tagged_name_requires_manual_review(env, recorded):
     store.link(7, "eu", 100, name)
     store.reserve_contact(7, "eu", 42)
     if recorded:
-        store.record_sync_review(7, "clan", "clan_name_long")
+        store.record_clan_review(7, "clan_name_long")
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
     card = report_lines(env.bot, {}, inspection)[-1]
@@ -1154,32 +1173,37 @@ async def test_advice_after_hierarchy_change_uses_current_permissions(env, can_r
     )
     store = env.bot.store
     store.link(7, "eu", 100, "Player")
-    store.record_sync_review(7, "discord", "hierarchy")
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
     card = report_lines(env.bot, {}, inspection)[-1]
-    deadline = inspection.issues[7]["retry_after"]
-    assert env.bot.t("admin_sync_discord").format(detail=env.bot.t("sync_hierarchy")) in card
-    assert env.bot.t("admin_sync_retry").format(timestamp=deadline) in card
     assert (env.bot.t("sync_missing_nickname_permission") in card) is not can_rename
     action = "admin_check_resync" if can_rename else "admin_check_nickname"
     assert card.strip().endswith(env.bot.t(action))
-    assert store.due_link(7) is None
+    assert store.sync_batches("eu")[0][0]["discord_id"] == 7
 
 
-async def test_hierarchy_and_expected_tag_are_visible_before_first_sync(env):
+@pytest.mark.parametrize("eligible", [True, False])
+async def test_protected_contact_is_informational_and_still_checked(env, eligible):
     member = env.add(name="Player", roles=(2, 3))
     member.top_role = 22
     env.guild.me = SimpleNamespace(top_role=17)
     env.bot.store.link(7, "eu", 100, "Player")
     env.bot.store.reserve_contact(7, "eu", 42)
+    if not eligible:
+        env.clans[100] = (42, "private", "TAG")
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
-    card = report_lines(env.bot, {}, inspection)[-1]
-    assert env.bot.t("sync_hierarchy") in card
-    assert env.bot.t("status_expected_nickname") in card
-    assert discord.utils.escape_markdown("Player [TAG]") in card
-    assert env.bot.t("admin_check_nickname") in card
+    view = ReportView(env.bot, {}, inspection)
+    summary, card = view.pages
+    assert "ℹ️ Player" in summary and env.bot.t("sync_hierarchy") in summary
+    assert inspection.metrics["nickname_mismatch"] == inspection.metrics["tag_mismatch"] == 0
+    assert "/resync" not in card
+    if eligible:
+        assert card.strip() == env.bot.t("admin_no_errors")
+        assert "🔴" not in summary and view.embed().color is None
+    else:
+        assert env.bot.t("metric_rank_lost") in card
+        assert env.bot.t("admin_check_contact") in card
 
 
 @pytest.mark.parametrize(

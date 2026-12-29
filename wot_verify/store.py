@@ -6,10 +6,6 @@ import time
 from pathlib import Path
 
 SYNC_INTERVAL = 30 * 86400
-DUE_LINKS = """
-    FROM links AS l LEFT JOIN sync_issues AS s USING (discord_id)
-    WHERE l.synced_at <= ? AND coalesce(s.retry_after, 0) <= ?
-"""
 
 
 class Store:
@@ -168,6 +164,8 @@ class Store:
         with self.db:
             if verified:
                 self._clear_clan_review(discord_id)
+                if suffix is None:  # Protected nickname, no new tag to track.
+                    return
             self.db.execute(
                 "INSERT OR IGNORE INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix)
             )
@@ -191,16 +189,16 @@ class Store:
             self.db.execute("INSERT INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix))
             self._clear_clan_review(discord_id)
 
-    def due(self):
-        now = int(time.time())
-        return self.db.execute("SELECT l.* " + DUE_LINKS, (now - SYNC_INTERVAL, now)).fetchall()
-
-    def due_link(self, discord_id):
-        now = int(time.time())
-        return self.db.execute(
-            "SELECT l.* " + DUE_LINKS + " AND l.discord_id=?",
-            (now - SYNC_INTERVAL, now, discord_id),
-        ).fetchone()
+    def sync_batches(self, region):
+        """Partition one snapshot so no account is scheduled twice at the 30-day boundary."""
+        cutoff = int(time.time()) - SYNC_INTERVAL
+        due, recent = [], []
+        for row in self.db.execute("SELECT * FROM links WHERE region=?", (region,)):
+            if row["synced_at"] <= cutoff:
+                due.append(row)
+            else:
+                recent.append(row)
+        return due, recent
 
     def queue_contact_notice(self, discord_id, region, account_id, clan_id, clan_tag, channel_id):
         with self.db:
@@ -292,51 +290,25 @@ class Store:
             self.db.execute("DELETE FROM retry_sessions WHERE cookie_hash=?", (row["cookie_hash"],))
             return row
 
-    def record_sync_review(self, discord_id, kind, reason):
+    def record_clan_review(self, discord_id, reason):
         with self.db:
-            self._reset_failure_count(discord_id)
-            if kind == "clan":
-                # The clan check precedes the rename. Keep an unexpired hierarchy
-                # deadline even if a failed lookup temporarily replaced its reason.
-                self.db.execute(
-                    "DELETE FROM sync_issues WHERE discord_id=? AND retry_after<=?",
-                    (discord_id, int(time.time())),
-                )
-                self.db.execute(
-                    """UPDATE sync_issues SET kind='discord', reason='deferred'
-                       WHERE discord_id=? AND kind='technical'""",
-                    (discord_id,),
-                )
-                return (
-                    self.db.execute(
-                        """INSERT INTO clan_sync_reviews VALUES (?, ?)
-                       ON CONFLICT(discord_id) DO UPDATE SET clan_reason=excluded.clan_reason
-                       WHERE clan_reason != excluded.clan_reason""",
-                        (discord_id, reason),
-                    ).rowcount
-                    == 1
-                )
-            retry_after = int(time.time()) + SYNC_INTERVAL
+            self._clear_sync_issues(discord_id)
             return (
                 self.db.execute(
-                    """INSERT INTO sync_issues VALUES (?, ?, ?, ?)
-                   ON CONFLICT(discord_id) DO UPDATE SET
-                       kind=excluded.kind, reason=excluded.reason, retry_after=excluded.retry_after
-                   WHERE kind != excluded.kind OR reason != excluded.reason
-                      OR retry_after != excluded.retry_after""",
-                    (discord_id, kind, reason, retry_after),
+                    """INSERT INTO clan_sync_reviews VALUES (?, ?)
+                       ON CONFLICT(discord_id) DO UPDATE SET clan_reason=excluded.clan_reason
+                       WHERE clan_reason != excluded.clan_reason""",
+                    (discord_id, reason),
                 ).rowcount
                 == 1
             )
 
     def sync_failure_notice(self, discord_id, now, reason="unknown"):
         with self.db:
-            # An early manual failure cannot establish whether a blocked rename is possible.
             self.db.execute(
                 """INSERT INTO sync_issues VALUES (?, 'technical', ?, 0)
                    ON CONFLICT(discord_id) DO UPDATE SET
-                       kind=excluded.kind, reason=excluded.reason,
-                       retry_after=CASE WHEN excluded.reason='nickname' THEN 0 ELSE retry_after END""",
+                       kind=excluded.kind, reason=excluded.reason, retry_after=0""",
                 (discord_id, reason),
             )
             self.db.execute(

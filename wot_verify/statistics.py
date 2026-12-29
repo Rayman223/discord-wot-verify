@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-from .store import DUE_LINKS, SYNC_INTERVAL
+from .store import SYNC_INTERVAL
 
 
 @contextmanager
@@ -30,11 +30,10 @@ def local_statistics(store, now):
                 (),
             ),
             "never_synced": ("SELECT count(*) FROM links WHERE synced_at=0", ()),
-            "due": ("SELECT count(*) " + DUE_LINKS, (now - SYNC_INTERVAL, now)),
+            "due": ("SELECT count(*) FROM links WHERE synced_at<=?", (now - SYNC_INTERVAL,)),
             "recent": ("SELECT count(*) FROM links WHERE synced_at>?", (now - SYNC_INTERVAL,)),
             "oldest": ("SELECT min(synced_at) FROM links WHERE synced_at>0", ()),
             "newest": ("SELECT max(synced_at) FROM links WHERE synced_at>0", ()),
-            "sync_discord": ("SELECT count(*) FROM sync_issues WHERE retry_after>?", (now,)),
             "sync_clan": ("SELECT count(*) FROM clan_sync_reviews", ()),
             "sync_technical": ("SELECT count(*) FROM sync_issues WHERE kind='technical'", ()),
             "failures": ("SELECT count(*) FROM audit_failures WHERE failures>0", ()),
