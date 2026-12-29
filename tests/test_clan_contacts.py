@@ -80,6 +80,58 @@ async def test_contact_claim_preserves_birthday_candles_and_tag_cleanup_removes_
     assert member.edit.await_args.kwargs["nick"] == "Player 🕯️🕯"
 
 
+@pytest.mark.parametrize(
+    "membership,reason",
+    [
+        ((42, "private", "TAG"), "rank_lost"),
+        ((43, "commander", "NEW"), "clan_changed"),
+        (None, "clan_changed"),
+    ],
+)
+async def test_contact_review_preserves_reservation_and_alerts_once(bot, membership, reason):
+    client, member = bot
+    await client.claim_contact(10)
+    member.edit.reset_mock()
+    client.audit.emit = AsyncMock()
+    client.wg.clan_membership.return_value = membership
+    for _ in range(2):
+        with pytest.raises(ValueError, match="clan_review"):
+            await client.sync(client.store.get(10))
+    client.audit.emit.assert_awaited_once_with("clan_review", 10)
+    member.edit.assert_not_awaited()
+    member.remove_roles.assert_not_awaited()
+    assert client.store.contact(10)["clan_id"] == 42
+    assert client.store.contact_tags(10) == [" [TAG]"]
+    assert not client.store.db.execute("SELECT * FROM audit_failures").fetchall()
+    issue = client.store.db.execute("SELECT * FROM clan_sync_reviews").fetchone()
+    assert issue["clan_reason"] == reason
+    assert client.store.due()
+    client.wg.clan_membership.side_effect = ValueError("wg_error")
+    with pytest.raises(ValueError, match="wg_error"):
+        await client.sync(client.store.get(10))
+    client.wg.clan_membership.side_effect = None
+    with pytest.raises(ValueError, match="clan_review"):
+        await client.sync(client.store.get(10))
+    client.audit.emit.assert_awaited_once_with("clan_review", 10)
+    client.wg.clan_membership.return_value = (42, "commander", "TAG")
+    await client.sync(client.store.get(10))
+    assert not client.store.db.execute("SELECT * FROM sync_issues").fetchall()
+    assert not client.store.db.execute("SELECT * FROM clan_sync_reviews").fetchall()
+
+
+async def test_oversized_contact_name_emits_specific_alert_once(bot):
+    client, member = bot
+    await client.claim_contact(10)
+    client.wg.nickname.return_value = "P" * 27
+    client.audit.emit = AsyncMock()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="clan_name_long"):
+            await client.sync(client.store.get(10))
+    client.audit.emit.assert_awaited_once_with("clan_name_long", 10)
+    assert client.store.contact(10)["clan_id"] == 42
+    member.remove_roles.assert_not_awaited()
+
+
 async def test_personnel_officer_contact_can_resync(bot):
     client, member = bot
     client.wg.clan_membership.return_value = (42, "personnel_officer", "TAG")
@@ -290,6 +342,22 @@ async def test_unlink_never_alters_non_contact_custom_suffix(bot):
     assert await client.remove(10) is True
     member.edit.assert_not_awaited()
     assert client.store.get(10) is None
+
+
+async def test_cleanup_tracks_tag_confirmed_on_global_display_name(bot):
+    client, member = bot
+    member.nick = None
+    member.display_name = "Player [TAG]"
+    await client.claim_contact(10)
+    member.edit.assert_not_awaited()
+    member.edit.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason=""), "")
+    assert await client.remove_contact(10) is False
+    assert client.store.contact_tags(10) == [" [TAG]"]
+    member.roles = [SimpleNamespace(id=2)]
+    member.edit.side_effect = None
+    assert await client.remove_contact(10) is True
+    assert member.edit.await_args.kwargs["nick"] == "Player"
+    assert not client.store.contact_tags(10)
 
 
 async def test_cleanup_removes_only_recorded_tag_once(bot):

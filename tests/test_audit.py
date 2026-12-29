@@ -25,6 +25,16 @@ def env():
     return bot, channel
 
 
+@pytest.mark.parametrize("locale", ["en", "fr"])
+async def test_journal_requests_manual_length_check(env, locale):
+    bot, channel = env
+    bot.t = lambda key: t(key, locale)
+    await AuditJournal(bot).emit("clan_name_long", 123)
+    content = channel.send.call_args.args[0]
+    assert bot.t("audit_clan_name_long") in content
+    assert "32" in content and "/contacts" not in content
+
+
 async def test_journal_sends_only_fixed_event_and_ids(env):
     bot, channel = env
     await AuditJournal(bot).emit("linked", 123)

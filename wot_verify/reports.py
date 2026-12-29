@@ -2,7 +2,7 @@
 
 import discord
 
-from .nicknames import without_birthday_candles
+from .nicknames import display_name, nickname_limit, without_birthday_candles
 from .promotions import (
     IO_ERRORS,
     channel_checks,
@@ -97,9 +97,8 @@ async def status_report(bot, discord_id):
             if len(expected) > 32:
                 hints.append(bot.t("clan_name_long"))
                 expected = None
-    field(
-        "status_current_nickname", text(member.nick) if member.nick else bot.t("status_no_nickname")
-    )
+    current = display_name(member)
+    field("status_current_nickname", text(current) if current else bot.t("status_no_nickname"))
     field(
         "status_expected_nickname",
         text(expected) if expected is not None else bot.t("status_unknown"),
@@ -110,20 +109,14 @@ async def status_report(bot, discord_id):
         hints.append(bot.t("status_contact_review"))
     if pending_tags and not has_contact:
         hints.append(bot.t("status_tag_pending"))
-    current = without_birthday_candles(member.nick)
-    if bot.config.role_id not in roles or (expected is not None and current != expected):
-        hints.append(bot.t("status_resync_hint"))
+    needs_rename = expected is not None and without_birthday_candles(current) != expected
     me = member.guild.me
-    if (
-        expected is not None
-        and current != expected
-        and me is not None
-        and (
-            member.id == member.guild.owner_id
-            or member.top_role >= me.top_role
-            or not me.guild_permissions.manage_nicknames
-        )
-    ):
+    blocked = needs_rename and (
+        nickname_limit(member) or (me is not None and not me.guild_permissions.manage_nicknames)
+    )
+    if bot.config.role_id not in roles or (needs_rename and not blocked):
+        hints.append(bot.t("status_resync_hint"))
+    if blocked:
         hints.append(bot.t("status_nickname_blocked"))
     report.description = "\n".join(hints) if hints else bot.t("status_ok")
     return report

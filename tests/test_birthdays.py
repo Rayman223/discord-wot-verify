@@ -288,6 +288,25 @@ async def test_preview_uses_real_nickname_fallback_and_forces_non_birthday(
     env.channel.send.assert_not_awaited()
 
 
+async def test_preview_announces_without_creating_a_candle_only_server_nickname(env):
+    member = env.add(nickname=None)
+    member.display_name = "🕯️🕯"
+    interaction = SimpleNamespace(
+        guild_id=1,
+        user=member,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await env.bot.tree.get_command("admin_birthday_preview").callback(interaction, years=14)
+    interaction.followup.send.assert_awaited_once()
+    content = interaction.followup.send.await_args.args[0]
+    assert env.service.announcement_line(member.id, 14) in content
+    assert env.bot.t("birthday_preview_nickname_failed") not in content
+    assert env.service.store.decoration(1, member.id) is None
+    await env.service.tick(now=NOW + timedelta(days=1))
+    member.edit.assert_not_awaited()
+
+
 async def test_preview_reports_failed_rename_and_still_publishes_candles(env):
     member = env.add()
     member.edit.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason=""), "SECRET")
@@ -686,6 +705,79 @@ def freeze_calendar(monkeypatch, now=NOW):
             return now.astimezone(tz or UTC)
 
     monkeypatch.setattr("wot_verify.birthdays.datetime", Frozen)
+
+
+@pytest.mark.parametrize("owner", [True, False])
+@pytest.mark.parametrize("expired", [True, False])
+async def test_blocked_candle_edit_does_not_defer_matching_identity(
+    env, monkeypatch, owner, expired
+):
+    freeze_calendar(monkeypatch, NOW + timedelta(days=int(expired)))
+    member = env.add(nickname="Player [TAG] 🕯x14" if expired else "Player [TAG]")
+    member.roles.append(SimpleNamespace(id=3))
+    member.guild.owner_id = 7 if owner else 8
+    member.guild.me = SimpleNamespace(top_role=17)
+    member.top_role = 2 if owner else 22
+    env.bot.store.reserve_contact(7, "eu", 42)
+    env.bot.role = lambda _: SimpleNamespace(id=2)
+    await env.bot.sync(env.bot.store.get(7))
+    member.edit.assert_not_awaited()
+    assert env.bot.store.get(7)["synced_at"] > 0
+    assert env.bot.store.contact_tags(7) == [" [TAG]"]
+    assert not env.bot.store.db.execute("SELECT * FROM sync_issues").fetchall()
+    member.nick = "Player 🕯x14"
+    with pytest.raises(ValueError, match="nickname_blocked"):
+        await env.bot.sync(env.bot.store.get(7))
+    assert env.bot.store.db.execute("SELECT retry_after FROM sync_issues").fetchone()[0] > 0
+
+
+@pytest.mark.parametrize("birthday", [False, True])
+async def test_global_candles_alone_never_trigger_empty_nickname(env, birthday):
+    member = env.add(nickname=None)
+    member.display_name = "🕯️🕯"
+    now = NOW if birthday else NOW + timedelta(days=1)
+    await env.service.tick(now=now)
+    await env.service.tick(now=now + timedelta(minutes=15))
+    assert env.bot.member.await_count >= 2
+    member.edit.assert_not_awaited()
+    assert env.service.store.decoration(1, 7) is None
+    assert len(env.posted) == int(birthday)
+
+
+@pytest.mark.parametrize("owner", [False, True])
+async def test_personal_global_candles_do_not_create_a_server_nickname(env, monkeypatch, owner):
+    now = NOW + timedelta(days=1)
+    freeze_calendar(monkeypatch, now)
+    member = env.add(nickname=None)
+    member.guild.owner_id = 7 if owner else 8
+    member.display_name = "Player 🕯"
+    env.bot.role = lambda _: SimpleNamespace(id=2)
+    env.bot.contact_role = lambda _: SimpleNamespace(id=3)
+    env.bot.is_ready = lambda: True
+    await env.bot.sync(env.bot.store.get(7))
+    member.display_name = "Player [TAG] 🕯️"
+    await env.bot.claim_contact(7)
+    await env.service.tick(now=now)
+    await env.service.tick(now=now + timedelta(minutes=15))
+    member.edit.assert_not_awaited()
+    assert env.service.store.decoration(1, 7) is None
+    assert env.bot.store.get(7)["synced_at"] > 0
+    assert env.bot.store.contact_tags(7) == [" [TAG]"]
+
+
+async def test_birthday_preserves_matching_global_name_after_sync(env, monkeypatch):
+    freeze_calendar(monkeypatch, NOW - timedelta(days=1))
+    member = env.add(nickname=None)
+    member.display_name = "Player [TAG]"
+    member.roles.append(SimpleNamespace(id=3))
+    env.bot.store.reserve_contact(7, "eu", 42)
+    env.bot.role = lambda _: SimpleNamespace(id=2)
+    await env.bot.sync(env.bot.store.get(7))
+    member.edit.assert_not_awaited()
+    await env.service.process_member(7, NOW)
+    assert member.nick == "Player [TAG] " + "🕯" * 14
+    await env.service.process_member(7, NOW + timedelta(days=1))
+    assert member.nick == "Player [TAG]"
 
 
 async def test_resync_and_contact_claim_recompose_candles_without_changing_stored_identity(

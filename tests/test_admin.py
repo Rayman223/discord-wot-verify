@@ -229,6 +229,57 @@ async def test_contact_conflict_allows_independent_player_import(env, kind):
         assert env.bot.store.get(8) is not None
 
 
+async def test_ineligible_unlinked_contact_requires_moderation_without_reservation(env):
+    env.add(name="Player [TAG]", roles=(2, 3), clan=(42, "private", "TAG"))
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    assert env.bot.store.get(7) is None
+    assert env.bot.store.contact(7) is None
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("metric_rank_lost") in card
+    assert env.bot.t("metric_role_without_reservation") in card
+    assert env.bot.t("admin_check_reservation") in card
+    assert "/contacts" not in card
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+async def test_contact_review_takes_priority_over_visitor_retry_after_import(env, unsafe):
+    rank = "commander" if unsafe else "private"
+    env.add(name="Player [TAG]", roles=(2, 3, 4), clan=(42, rank, "TAG"))
+    env.guild.role_objects[3].managed = unsafe
+    env.bot.sync_visitor_role.side_effect = ValueError("discord_error")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    await inspection.apply()
+    assert env.bot.store.get(7) is not None
+    assert env.bot.store.contact(7) is None
+    card = report_lines(env.bot, {}, inspection, applying=True)[-1]
+    assert env.bot.t("metric_visitor_failed") in card
+    expected_reason = "metric_unsafe_role" if unsafe else "metric_role_without_reservation"
+    expected_action = "admin_check_logs" if unsafe else "admin_check_reservation"
+    assert env.bot.t(expected_reason) in card
+    assert env.bot.t(expected_action) in card
+    assert "/resync" not in card
+
+
+@pytest.mark.parametrize("visitor", [False, True])
+async def test_imported_owner_with_case_mismatch_needs_manual_rename(env, visitor):
+    member = env.add(name="player", roles=(2, 4) if visitor else (2,))
+    env.guild.owner_id = member.id
+    env.accounts["player"] = (100, "Player")
+    env.bot.sync_visitor_role.side_effect = ValueError("discord_error")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    assert env.bot.t("admin_check_identity") in report_lines(env.bot, {}, inspection)[-1]
+    await inspection.apply()
+    assert env.bot.store.get(member.id)["nickname"] == "Player"
+    card = report_lines(env.bot, {}, inspection, applying=True)[-1]
+    assert env.bot.t("sync_owner") in card
+    action = "admin_check_visitor_blocked" if visitor else "admin_check_nickname"
+    assert card.strip().endswith(env.bot.t(action))
+    member.edit.assert_not_awaited()
+
+
 async def test_visitor_failure_keeps_imported_link(env):
     env.add(roles=(2, 4))
     env.bot.sync_visitor_role.side_effect = ValueError("discord_error")
@@ -237,6 +288,10 @@ async def test_visitor_failure_keeps_imported_link(env):
     await inspection.apply()
     assert env.bot.store.get(7) is not None
     assert inspection.metrics["visitor_failed"] == 1
+    card = report_lines(env.bot, {}, inspection, applying=True)[-1]
+    assert env.bot.t("admin_check_visitor") in card
+    assert "/diagnose" in card and "/resync" in card
+    assert env.bot.t("admin_check_identity") not in card
 
 
 @pytest.mark.parametrize("kind", ["name", "roles", "link", "clan"])
@@ -312,6 +367,10 @@ async def test_commands_private_runtime_permissions_and_report_translation(env, 
     message = env.interaction.followup.send.return_value
     final = message.edit.call_args.kwargs
     text = "\n".join(final["view"].pages)
+    title = "admin_stats_title" if name == "stats" else "admin_preview"
+    assert final["embed"].title == env.bot.t(title)
+    note = "admin_stats_note" if name == "stats" else "admin_read_only"
+    assert env.bot.t(note) in final["content"]
     assert "attachments" not in final
     assert "file" not in env.interaction.followup.send.call_args.kwargs
     assert len(final["embed"]) <= 6000
@@ -349,15 +408,51 @@ async def test_wrong_server_and_timeout_release_operation(env, monkeypatch):
     assert env.bot.t("admin_partial") in "\n".join(final["view"].pages)
 
 
-async def test_import_rejects_foreign_region_identity(env):
-    env.add()
-    env.bot.store.link(7, "com", 100, "Player")
+async def test_stats_timeout_before_wg_check_does_not_suggest_resync(env):
+    member = env.add(name="Player")
+    member.nick = "Old"
+    env.guild.owner_id = member.id
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.record_sync_review(7, "discord", "owner")
+    before = list(store.db.iterdump())
+    env.bot.wg.lookup.side_effect = TimeoutError
+    await env.bot.tree.get_command("stats").callback(env.interaction)
+    final = env.interaction.followup.send.return_value.edit.call_args.kwargs
+    assert env.bot.t("admin_partial") in final["content"]
+    card = final["view"].pages[-1]
+    assert "Old" in card and env.bot.t("sync_owner") in card
+    assert env.bot.t("admin_check_again") in card
+    assert "/resync" not in card
+    assert list(store.db.iterdump()) == before
+
+
+@pytest.mark.parametrize("region", ["com", "asia"])
+@pytest.mark.parametrize("absent_contact", [False, True])
+async def test_import_rejects_foreign_region_identity(env, region, absent_contact):
+    store = env.bot.store
+    store.link(7, region, 100, "Player")
+    if absent_contact:
+        store.reserve_contact(7, region, 42)
+    else:
+        env.add(roles=(2, 4))
+    before = list(store.db.iterdump())
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert region.upper() in card and "EU" in card
+    assert env.bot.t("admin_check_region") in card
+    assert "/stats" not in card and "/resync" not in card
     await inspection.apply()
+    assert report_lines(env.bot, {}, inspection, applying=True)[-1] == card
     assert inspection.metrics["wg_unknown"] == 1
+    assert inspection.metrics["imported"] == 0
+    env.bot.wg.lookup.assert_awaited_once_with([], [], clan_ids=[])
+    env.bot.wg.find_exact.assert_not_awaited()
     env.bot.wg.nickname.assert_not_awaited()
     env.bot.wg.clan_membership.assert_not_awaited()
+    env.bot.sync_visitor_role.assert_not_awaited()
+    assert list(store.db.iterdump()) == before
 
 
 async def test_import_rechecks_unique_constraints_after_scan(env):
@@ -385,6 +480,11 @@ async def test_contact_without_player_is_never_imported(env):
     await inspection.apply()
     assert inspection.metrics["contact_without_player"] == 1
     assert env.bot.store.get(member.id) is None
+    card = report_lines(env.bot, {}, inspection, applying=True)[-1]
+    assert "Player" in card
+    assert env.bot.t("metric_contact_without_player") in card
+    assert env.bot.t("metric_role_without_reservation") in card
+    assert env.bot.t("admin_check_reservation") in card
 
 
 def test_local_statistics_preserve_callers_pending_transaction(env):
@@ -527,6 +627,28 @@ async def test_api_starts_are_spaced_and_concurrency_bounded(tmp_path):
         assert all(right - left >= 0.48 for left, right in pairwise(starts))
     finally:
         bot.store.close()
+
+
+async def test_absence_does_not_resolve_clan_review_during_wg_outage(env):
+    store = env.bot.store
+    store.link(99, "eu", 200, "Departed")
+    store.reserve_contact(99, "eu", 42)
+    store.record_sync_review(99, "clan", "rank_lost")
+    with pytest.raises(discord.NotFound):
+        await env.bot.sync(store.get(99))
+    env.bot.wg.clan_membership.side_effect = ValueError("wg_error")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("metric_rank_lost") in card
+    assert env.bot.t("metric_wg_unknown") in card
+    assert local_statistics(store, 4_000_000)["sync_clan"] == 1
+    assert store.contact(99)["clan_id"] == 42
+    env.add(99, "Departed", account_id=200)
+    await env.bot.sync(store.get(99))
+    assert local_statistics(store, 4_000_000)["sync_clan"] == 1
+    store.unlink(99)
+    assert local_statistics(store, 4_000_000)["sync_clan"] == 0
 
 
 async def test_absent_contact_clan_and_rank_are_still_checked_without_role_mutation(env):
@@ -885,6 +1007,226 @@ def test_report_lists_error_names_and_omits_matches_and_success_events(env):
     env.bot.wg.lookup.assert_not_awaited()
 
 
+async def test_report_groups_stored_outcomes_and_current_anomalies(env):
+    store = env.bot.store
+    for i, name in enumerate(("Owner", "Contact", "Player", "Legacy"), 1):
+        member = env.add(i, name, roles=(2, 3) if i == 2 else (2,), account_id=100 + i)
+        store.link(i, "eu", 100 + i, name)
+        if i == 1:
+            member.nick = "Old"
+            env.guild.owner_id = member.id
+        if i == 2:
+            member.nick = "Contact [TAG]"
+            env.clans[102] = (42, "private", "TAG")
+            store.reserve_contact(2, "eu", 42)
+    store.record_sync_review(1, "discord", "owner")
+    store.record_sync_review(2, "clan", "rank_lost")
+    store.sync_failure_notice(3, 10, "visitor_role")
+    with store.db:
+        store.db.execute("INSERT INTO audit_failures VALUES (4, 86, 0)")
+    before = list(store.db.iterdump())
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    local = local_statistics(store, 4_000_000)
+    assert local["sync_discord"] == local["sync_clan"] == local["sync_technical"] == 1
+    assert local["failures"] == 2 and local["due"] == 3
+    view = ReportView(env.bot, local, inspection)
+    view.index = len(view.pages) - 1
+    assert view.embed().title == env.bot.t("admin_errors_title")
+    contact, legacy, owner, player = view.embed().description.strip().split("\n\n")
+    assert env.bot.t("admin_check_contact") in contact
+    assert contact.count(env.bot.t("metric_rank_lost")) == 1
+    assert env.bot.t("admin_sync_legacy").format(count=86) in legacy
+    assert env.bot.t("sync_owner") in owner and env.bot.t("admin_check_nickname") in owner
+    assert "• " + env.bot.t("metric_nickname_mismatch") in owner
+    assert env.bot.t("sync_visitor_role") in player and env.bot.t("admin_check_logs") in player
+    assert list(store.db.iterdump()) == before
+
+
+async def test_active_deferral_visible_during_wg_failure_until_deadline(env, monkeypatch):
+    env.add()
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    start = 4_000_000
+    monkeypatch.setattr("wot_verify.store.time.time", lambda: start)
+    store.record_sync_review(7, "discord", "owner")
+    store.sync_failure_notice(7, start + 1, "wg_nickname")
+    env.bot.wg.nickname.side_effect = ValueError("wg_error")
+    deadline = start + 30 * 86400
+    for now in (deadline - 1, deadline):
+        local = local_statistics(store, now)
+        inspection = Inspection(env.bot, now=now)
+        await inspection.scan(env.guild)
+        card = report_lines(env.bot, local, inspection)[-1]
+        assert local["sync_technical"] == 1
+        assert local["sync_discord"] == int(now < deadline)
+        assert local["due"] == int(now >= deadline)
+        assert env.bot.t("sync_wg_nickname") in card
+        retry = env.bot.t("admin_sync_retry").format(timestamp=deadline)
+        assert (retry in card) == (now < deadline)
+
+
+async def test_clan_review_survives_technical_failure_and_preserves_alert_cooldown(env):
+    env.add(name="Player [TAG]", roles=(2, 3))
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.reserve_contact(7, "eu", 42)
+    now = 4_000_000
+    assert not store.sync_failure_notice(7, now, "wg_clan")
+    assert store.sync_failure_notice(7, now, "wg_clan")
+    assert store.record_sync_review(7, "clan", "rank_lost")
+    assert local_statistics(store, now)["failures"] == 0
+    assert not store.sync_failure_notice(7, now + 1, "wg_clan")
+    assert not store.sync_failure_notice(7, now + 2, "wg_clan")
+    local = local_statistics(store, now + 2)
+    assert local["sync_technical"] == local["sync_clan"] == local["alerts_24h"] == 1
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, local, inspection)[-1]
+    assert env.bot.t("metric_rank_lost") in card
+    assert env.bot.t("sync_wg_clan") in card
+    assert store.sync_failure_notice(7, now + 86400, "wg_clan")
+    assert not store.record_sync_review(7, "clan", "rank_lost")
+    assert store.record_sync_review(7, "clan", "clan_changed")
+    store.release_contact(7)
+    assert local_statistics(store, now + 86400)["sync_clan"] == 0
+    assert report_lines(env.bot, {}, Inspection(env.bot))[-1] == env.bot.t("admin_no_errors")
+
+
+@pytest.mark.parametrize("clan", [(42, "private", "TAG"), (43, "commander", "NEW"), None])
+async def test_current_clan_problem_takes_priority_over_saved_length_issue(env, clan):
+    env.add(name="Player [TAG]", roles=(2, 3), clan=clan)
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.reserve_contact(7, "eu", 42)
+    store.record_sync_review(7, "clan", "clan_name_long")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    saved = env.bot.t("admin_sync_clan").format(detail=env.bot.t("sync_clan_name_long"))
+    assert saved in card.splitlines()
+    assert env.bot.t("admin_check_contact") in card
+    assert env.bot.t("admin_check_length") not in card
+
+
+async def test_live_length_issue_keeps_last_reported_rank_separate(env):
+    name = "P" * 27
+    env.add(name=name, roles=(2, 3))
+    store = env.bot.store
+    store.link(7, "eu", 100, name)
+    store.reserve_contact(7, "eu", 42)
+    store.record_sync_review(7, "clan", "rank_lost")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    assert inspection.metrics["rank_lost"] == 0
+    card = report_lines(env.bot, {}, inspection)[-1]
+    saved = env.bot.t("admin_sync_clan").format(detail=env.bot.t("metric_rank_lost"))
+    assert saved in card.splitlines()
+    assert "• " + env.bot.t("sync_clan_name_long") in card.splitlines()
+    assert env.bot.t("admin_check_length") in card
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_oversized_tagged_name_requires_manual_review(env, recorded):
+    name = "P" * 27
+    env.add(name=name, roles=(2, 3))
+    store = env.bot.store
+    store.link(7, "eu", 100, name)
+    store.reserve_contact(7, "eu", 42)
+    if recorded:
+        store.record_sync_review(7, "clan", "clan_name_long")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("admin_check_length") in card
+    assert card.count(env.bot.t("sync_clan_name_long")) == 1
+    assert "/contacts" not in card
+    assert env.bot.t("status_expected_nickname") not in card
+
+
+@pytest.mark.parametrize("can_rename", [True, False])
+async def test_advice_after_hierarchy_change_uses_current_permissions(env, can_rename):
+    member = env.add(name="Player")
+    member.nick = "Old"
+    member.top_role = 10
+    env.guild.me = SimpleNamespace(
+        top_role=17, guild_permissions=discord.Permissions(manage_nicknames=can_rename)
+    )
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.record_sync_review(7, "discord", "hierarchy")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    deadline = inspection.issues[7]["retry_after"]
+    assert env.bot.t("admin_sync_discord").format(detail=env.bot.t("sync_hierarchy")) in card
+    assert env.bot.t("admin_sync_retry").format(timestamp=deadline) in card
+    assert (env.bot.t("sync_missing_nickname_permission") in card) is not can_rename
+    action = "admin_check_resync" if can_rename else "admin_check_nickname"
+    assert card.strip().endswith(env.bot.t(action))
+    assert store.due_link(7) is None
+
+
+async def test_hierarchy_and_expected_tag_are_visible_before_first_sync(env):
+    member = env.add(name="Player", roles=(2, 3))
+    member.top_role = 22
+    env.guild.me = SimpleNamespace(top_role=17)
+    env.bot.store.link(7, "eu", 100, "Player")
+    env.bot.store.reserve_contact(7, "eu", 42)
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("sync_hierarchy") in card
+    assert env.bot.t("status_expected_nickname") in card
+    assert discord.utils.escape_markdown("Player [TAG]") in card
+    assert env.bot.t("admin_check_nickname") in card
+
+
+@pytest.mark.parametrize(
+    "reserved,name", [(True, "Player"), (False, "Player"), (False, "Player [TAG]")]
+)
+async def test_report_does_not_recommend_resync_for_inconsistent_contact(env, reserved, name):
+    env.add(name=name, roles=(2,) if reserved else (2, 3))
+    env.bot.store.link(7, "eu", 100, "Player")
+    if reserved:
+        env.bot.store.reserve_contact(7, "eu", 42)
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("admin_check_reservation") in card
+    metric = "metric_reservation_without_role" if reserved else "metric_role_without_reservation"
+    assert env.bot.t(metric) in card
+    assert env.bot.t("status_expected_nickname") not in card
+    assert env.bot.t("admin_check_resync") not in card
+    if name == "Player [TAG]":
+        await inspection.apply()
+        assert env.bot.store.contact(7) is not None
+        assert report_lines(env.bot, {}, inspection, applying=True)[-1] == env.bot.t(
+            "admin_no_errors"
+        )
+
+
+async def test_paginated_errors_keep_each_player_and_action_together(env):
+    inspection = Inspection(env.bot)
+    inspection.reviews = [
+        Review(i, f"Player{i}", {2}, nickname="*" * 4000, reasons=["identity_conflict"])
+        for i in range(50)
+    ]
+    view = ReportView(env.bot, {}, inspection)
+    details = [
+        p
+        for p, title in zip(view.pages, view.titles, strict=True)
+        if title == env.bot.t("admin_errors_title")
+    ]
+    assert len(details) > 1
+    assert sum(page.count("Discord ID ") for page in details) == 50
+    for page in details:
+        assert len(page) <= 4096
+        for card in page.strip().split("\n\n"):
+            assert card.startswith("**Player")
+            assert card.endswith("→ " + env.bot.t("admin_check_identity"))
+
+
 def test_report_distinguishes_unknown_and_stored_wot_names(env):
     env.bot.store.link(9, "eu", 200, "SavedPlayer")
     inspection = Inspection(env.bot)
@@ -911,7 +1253,9 @@ def test_error_names_cannot_inject_mentions_markdown_or_extra_lines(env):
     ]
     lines = report_lines(env.bot, {}, inspection)
     details = lines[lines.index(env.bot.t("admin_errors_title")) + 1 :]
-    assert len(details) == 1 and "\n" not in details[0]
+    assert len(details) == 1
+    assert len(details[0].splitlines()) == 4
+    assert "Discord ID 7" in details[0].splitlines()[0]
     assert "<@175972964527767553>" not in details[0] and "@everyone" not in details[0]
     assert "**Discord**" not in details[0]
     assert discord.utils.escape_markdown(nickname) in details[0]

@@ -141,6 +141,17 @@ async def test_partial_success_explains_hierarchy_and_clears_cookie(env):
     assert response.cookies["wot_verification"]["max-age"] == "0"
 
 
+@pytest.mark.parametrize("reason", ["clan_review", "clan_name_long"])
+async def test_clan_review_explains_manual_resolution_without_retry(env, reason):
+    bot, client = env
+    bot.sync.side_effect = ValueError(reason)
+    response = await invoke(bot, client, bot.states.issue(7, 42))
+    body = await response.text()
+    assert response.status == 409
+    assert "Account linked" in body and "moderator" in body
+    assert "<form" not in body and "wot_retry" not in response.cookies
+
+
 async def test_invalid_state_returns_to_server_without_trusting_channel(env):
     bot, client = env
     token = bot.states.issue(7, 42).replace(".42.", ".999.")

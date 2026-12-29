@@ -155,7 +155,7 @@ async def test_failed_syncs_alert_once_and_success_resets_counter(bot):
     bot.audit.emit.assert_awaited_once_with("sync_failed", 1)
 
 
-async def test_departed_member_does_not_alert_and_keeps_link(bot):
+async def test_departed_member_does_not_alert_and_keeps_link(bot, caplog, monkeypatch):
     bot.store.link(1, "eu", 10, "Player")
     bot.store.sync_failure_notice(1, 100000)
     bot.member = AsyncMock(side_effect=discord.NotFound(SimpleNamespace(status=404, reason=""), ""))
@@ -163,9 +163,71 @@ async def test_departed_member_does_not_alert_and_keeps_link(bot):
     for _ in range(3):
         with pytest.raises(discord.NotFound):
             await bot.sync(bot.store.get(1))
+    monkeypatch.setattr("wot_verify.bot.asyncio.sleep", AsyncMock())
+    await bot.monthly_sync()
+    assert not caplog.records
     bot.audit.emit.assert_not_awaited()
     assert bot.store.get(1) is not None
     assert bot.store.db.execute("SELECT count(*) FROM audit_failures").fetchone()[0] == 0
+    assert bot.store.db.execute("SELECT count(*) FROM sync_issues").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("reason", ["owner", "hierarchy"])
+async def test_nickname_limit_defers_automatic_sync_only(bot, reason, caplog):
+    bot.store.link(1, "eu", 10, "Player")
+    bot.store.sync_failure_notice(1, 100000)
+    bot.audit.emit = AsyncMock()
+    member = SimpleNamespace(
+        id=1,
+        nick=None,
+        display_name="Old",
+        roles=[SimpleNamespace(id=456)],
+        guild=SimpleNamespace(
+            owner_id=1 if reason == "owner" else 2, me=SimpleNamespace(top_role=17)
+        ),
+        top_role=17,
+        add_roles=AsyncMock(),
+        edit=AsyncMock(),
+    )
+    bot.member = AsyncMock(return_value=member)
+    bot.role = lambda _: "role"
+    bot.wg = SimpleNamespace(
+        nickname=AsyncMock(return_value="Player"),
+        creation_dates=AsyncMock(return_value={10: 1352203200}),
+    )
+    with pytest.raises(ValueError, match="nickname_blocked"):
+        await bot.sync(bot.store.get(1))
+    assert not caplog.records
+    assert bot.store.get(1)["synced_at"] == 0
+    assert not bot.store.due()
+    assert not bot.store.db.execute("SELECT * FROM audit_failures").fetchall()
+    issue = bot.store.db.execute("SELECT * FROM sync_issues").fetchone()
+    assert (issue["kind"], issue["reason"]) == ("discord", reason)
+    bot.audit.emit.assert_not_awaited()
+    await bot.monthly_sync()
+    bot.member.assert_awaited_once()
+    member.display_name = "Player"
+    await bot.sync(bot.store.get(1))
+    assert bot.store.get(1)["synced_at"] > 0
+    assert not bot.store.db.execute("SELECT * FROM sync_issues").fetchall()
+    member.edit.assert_not_awaited()
+    member.add_roles.assert_not_awaited()
+
+
+async def test_technical_error_logs_only_step_and_numeric_discord_details(bot, caplog):
+    bot.store.link(1, "eu", 10, "Player")
+    error = discord.NotFound(
+        SimpleNamespace(status=404, reason="PRIVATE"), {"code": 10004, "message": "PRIVATE"}
+    )
+    bot.member = AsyncMock(side_effect=error)
+    with pytest.raises(discord.NotFound):
+        await bot.sync(bot.store.get(1))
+    assert "member=1 step=member error=NotFound status=404 code=10004" in caplog.text
+    assert "PRIVATE" not in caplog.text
+    assert "PRIVATE" not in str(list(bot.store.db.iterdump()))
+    issue = bot.store.db.execute("SELECT * FROM sync_issues").fetchone()
+    assert (issue["kind"], issue["reason"]) == ("technical", "member")
+    assert bot.store.due()
 
 
 async def test_not_found_during_role_update_still_alerts(bot):

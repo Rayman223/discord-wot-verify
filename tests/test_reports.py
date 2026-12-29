@@ -127,6 +127,18 @@ async def test_status_command_private_and_read_only(env):
     assert "PRIVATE_" not in str(report.to_dict())
 
 
+async def test_owner_matching_display_name_needs_no_nickname(env):
+    bot, member, _, _ = env
+    bot.store.link(7, "eu", 100, "Player")
+    member.guild.owner_id = member.id
+    member.nick = None
+    member.display_name = "Player"
+    report = await status_report(bot, 7)
+    assert bot.t("status_no_nickname") not in values(report)
+    assert bot.t("status_nickname_blocked") not in report.description
+    assert bot.t("status_resync_hint") not in report.description
+
+
 async def test_status_missing_role_and_blocked_nickname(env):
     bot, member, _, _ = env
     bot.store.link(7, "eu", 100, "Player")
