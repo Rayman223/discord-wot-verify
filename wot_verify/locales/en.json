@@ -286,7 +286,7 @@
   "promotion_accept": "Accept",
   "promotion_refuse": "Refuse",
   "promotion_retry_archive": "Retry archiving",
-  "promotion_archive_failed": "The refusal was posted, but Discord could not lock and archive the thread. Click **Retry archiving**.",
+  "promotion_archive_failed": "The refusal was posted. Click **Retry archiving** if available. Otherwise, the bot will retry when the member clicks **Request a promotion**.",
   "promotion_reason": "Reason for refusal",
   "promotion_reason_required": "Enter a reason the member can use to understand the refusal.",
   "promotion_mod_only": "Only members with the configured moderator role can decide on this request.",

@@ -604,6 +604,45 @@ async def test_refusal_posts_reason_before_lock_and_retry_uses_the_same_reason(s
     assert len(scenario.channels) == 2
 
 
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_panel_finishes_published_refusal_without_a_retry_button(scenario, interrupted):
+    thread = await scenario.submit()
+    click = scenario.interaction(user=scenario.staff, thread=thread)
+    service = scenario.bot.promotions
+    edit = thread.edit.side_effect
+    if interrupted:
+        thread.edit.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await service.decide(click, click.message, "refused", "Hors sujet")
+        click.message.edit.assert_awaited_once_with(view=None)
+    else:
+        thread.edit.side_effect = TimeoutError
+        click.message.edit.side_effect = [None, TimeoutError]
+        await service.decide(click, click.message, "refused", "Hors sujet")
+        click.followup.send.assert_awaited_once_with(
+            scenario.bot.t("promotion_archive_failed"), ephemeral=True
+        )
+        click.message.edit.side_effect = None
+
+    assert service.store.open_request(1, scenario.member.id)["published"]
+    scenario.reopen()
+    thread.edit.side_effect = edit
+    thread.get_partial_message.return_value = click.message
+    panel = scenario.interaction()
+    await scenario.bot.promotions.start(panel)
+
+    panel.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_start_again"), ephemeral=True
+    )
+    thread.get_partial_message.assert_called_once_with(click.message.id)
+    assert thread.locked and thread.archived
+    assert click.message.edit.await_args.kwargs == {"view": None}
+    assert len(thread.messages) == 2
+    row = scenario.bot.promotions.store.for_thread(1, thread.id)
+    assert row["closed"] and row["moderator_id"] == scenario.staff.id
+    assert row["decision"] == "refused" and row["reason"] == "Hors sujet"
+
+
 async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
     thread = await scenario.submit()
     member = scenario.member

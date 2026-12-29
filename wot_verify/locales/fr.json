@@ -286,7 +286,7 @@
   "promotion_accept": "Accepter",
   "promotion_refuse": "Refuser",
   "promotion_retry_archive": "Réessayer l’archivage",
-  "promotion_archive_failed": "Le refus a été publié, mais Discord n’a pas pu verrouiller et archiver le fil. Cliquez sur « Réessayer l’archivage ».",
+  "promotion_archive_failed": "Le refus a été publié. Si le bouton « Réessayer l’archivage » est visible, cliquez dessus. Sinon, le bot réessaiera quand le membre cliquera sur « Faire sa pub ».",
   "promotion_reason": "Motif du refus",
   "promotion_reason_required": "Indiquez un motif qui permet au membre de comprendre le refus.",
   "promotion_mod_only": "Seuls les membres qui ont le rôle de modération configuré peuvent traiter cette demande.",

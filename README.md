@@ -270,7 +270,9 @@ approve to grant **Contributor**, or refuse with a reason visible to the member
 before the thread is locked and archived. Once the decision is posted, the bot
 removes **Accept** and **Refuse** from the original message. If archiving a
 refused request fails, moderators can use **Retry archiving** without sending
-the reason again. Approved threads follow the channel's normal auto-archive
+the reason again. The bot also retries any unfinished archival when the
+applicant clicks **Request a promotion** again, even if a restart interrupted
+the removal of the buttons. Approved threads follow the channel's normal auto-archive
 behavior. Requests and decisions survive bot restarts.
 If a role update fails, moderators can retry **Accept** after correcting the
 Discord configuration.
