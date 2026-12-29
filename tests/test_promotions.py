@@ -270,6 +270,68 @@ async def test_panel_form_submission_and_repeat_reuses_private_thread(scenario):
     assert all(button.custom_id != "wot:promotion:v1" for button in LoginView(bot).children)
 
 
+async def test_uncached_parent_is_fetched_for_submission_and_repeat(scenario):
+    scenario.guild.get_channel = lambda channel_id: None
+    scenario.guild.fetch_channel.side_effect = lambda channel_id: (
+        scenario.parent if channel_id == 12 else scenario.channels[channel_id]
+    )
+    thread = await scenario.submit()
+    click = scenario.interaction()
+    await LoginView(scenario.bot).children[-1].callback(click)
+    assert thread.jump_url in click.followup.send.await_args.args[0]
+    scenario.parent.create_thread.assert_awaited_once()
+
+
+async def test_uncached_parent_from_another_guild_gives_private_error(scenario):
+    scenario.guild.get_channel = lambda channel_id: None
+    scenario.guild.fetch_channel.side_effect = discord.InvalidData("Different guild")
+    click = scenario.interaction()
+
+    await scenario.bot.promotions.submit(click, ("WoT", "Tank guides", ""))
+
+    click.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_unavailable"), ephemeral=True
+    )
+    assert scenario.bot.promotions.store.open_request(1, scenario.member.id) is None
+    scenario.parent.create_thread.assert_not_awaited()
+
+
+@pytest.mark.parametrize("problem", ["permission", "hierarchy"])
+async def test_grant_permission_is_only_required_when_accepting(scenario, problem):
+    if problem == "permission":
+        scenario.me.guild_permissions.manage_roles = False
+    else:
+        scenario.contributor.position = 30
+    thread = await scenario.submit()
+    accept = PromotionDecisionView(scenario.bot.promotions).children[0].callback
+    attempt = scenario.interaction(user=scenario.staff, thread=thread)
+    await accept(attempt)
+    scenario.member.add_roles.assert_not_awaited()
+    attempt.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_role_failed"), ephemeral=True
+    )
+    scenario.me.guild_permissions.manage_roles = True
+    scenario.contributor.position = 2
+    await accept(scenario.interaction(user=scenario.staff, thread=thread))
+    scenario.member.add_roles.assert_awaited_once()
+
+
+@pytest.mark.parametrize("problem", ["promotion_diagnose_grant_threads", "diagnose_role_invalid"])
+async def test_required_promotion_checks_are_logged(scenario, caplog, problem):
+    if problem == "diagnose_role_invalid":
+        scenario.contributor.permissions.administrator = True
+    else:
+        scenario.bot_perms.create_private_threads = False
+    click = scenario.interaction()
+    await scenario.bot.promotions.submit(click, ("WoT", "Tank guides", ""))
+    click.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_unavailable"), ephemeral=True
+    )
+    scenario.parent.create_thread.assert_not_awaited()
+    assert problem in caplog.text
+    assert "Tank guides" not in caplog.text
+
+
 @pytest.mark.parametrize("recorded_message", [True, False])
 async def test_panel_directs_member_who_left_thread_to_moderation(scenario, recorded_message):
     thread = await scenario.submit()
@@ -575,7 +637,57 @@ async def test_grant_error_keeps_acceptance_if_the_result_cannot_be_read(scenari
     )
 
 
-def test_diagnose_validates_promotion_parent_permissions_and_roles(scenario):
+@pytest.mark.parametrize("in_thread", [False, True])
+async def test_diagnose_checks_permissions_on_uncached_promotion_channel(scenario, in_thread):
+    scenario.guild.get_channel = lambda channel_id: None
+    scenario.guild.fetch_channel.side_effect = None
+    scenario.guild.fetch_channel.return_value = scenario.parent
+    scenario.bot_perms.create_private_threads = False
+    click = scenario.interaction()
+    if in_thread:
+        click.channel = Mock(spec=discord.Thread)
+        click.channel.parent = None
+        click.channel.permissions_for.side_effect = discord.ClientException(
+            "Parent channel not found"
+        )
+        click.app_permissions = discord.Permissions(
+            view_channel=True, read_message_history=True, send_messages_in_threads=True
+        )
+    bot = scenario.bot
+
+    await bot.tree.get_command("diagnose").callback(click)
+
+    scenario.guild.fetch_channel.assert_awaited_once_with(scenario.parent.id)
+    report = click.followup.send.await_args.kwargs["embed"]
+    fields = {f.name: f.value for f in report.fields}
+    if in_thread:
+        assert fields[bot.t("diagnose_send_messages")] == bot.t("diagnose_ok")
+        assert fields[bot.t("diagnose_embed_links")] == bot.t("diagnose_grant_embed")
+    assert fields[bot.t("promotion_diagnose_parent")] == bot.t("diagnose_ok")
+    assert fields[bot.t("promotion_diagnose_threads")] == bot.t("promotion_diagnose_grant_threads")
+
+
+@pytest.mark.parametrize(
+    ("failure", "advice"),
+    [
+        (discord.InvalidData("Different guild"), "promotion_diagnose_text_channel"),
+        (
+            discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), ""),
+            "promotion_diagnose_grant_access",
+        ),
+        (TimeoutError(), "diagnose_channel_unknown"),
+    ],
+)
+async def test_diagnose_reports_promotion_channel_lookup_failure(scenario, failure, advice):
+    scenario.guild.get_channel = lambda channel_id: None
+    scenario.guild.fetch_channel.side_effect = failure
+    bot = scenario.bot
+    report = await diagnose_report(bot, scenario.interaction())
+    fields = {f.name: f.value for f in report.fields}
+    assert fields[bot.t("promotion_diagnose_parent")] == bot.t(advice)
+
+
+async def test_diagnose_validates_promotion_parent_permissions_and_roles(scenario):
     bot = scenario.bot
     click = scenario.interaction()
     click.channel = None
@@ -584,14 +696,14 @@ def test_diagnose_validates_promotion_parent_permissions_and_roles(scenario):
         if target is scenario.me
         else scenario.permissions_for(target)
     )
-    fields = {f.name: f.value for f in diagnose_report(bot, click).fields}
+    fields = {f.name: f.value for f in (await diagnose_report(bot, click)).fields}
     for key in ("parent", "access", "threads", "moderator", "ping", "contributor"):
         assert fields[bot.t(f"promotion_diagnose_{key}")] == bot.t("diagnose_ok")
 
     scenario.bot_perms.update(create_private_threads=False, mention_everyone=False)
     scenario.mod_perms.update(manage_threads=False)
     scenario.contributor.position = 30
-    fields = {f.name: f.value for f in diagnose_report(bot, click).fields}
+    fields = {f.name: f.value for f in (await diagnose_report(bot, click)).fields}
     for key in ("threads", "moderator", "ping"):
         assert fields[bot.t(f"promotion_diagnose_{key}")] == bot.t(
             f"promotion_diagnose_grant_{key}"
@@ -599,7 +711,10 @@ def test_diagnose_validates_promotion_parent_permissions_and_roles(scenario):
     assert fields[bot.t("promotion_diagnose_contributor")] == bot.t("diagnose_role_hierarchy")
 
     bot.config = replace(bot.config, promotion_channel_id=99)
-    fields = {f.name: f.value for f in diagnose_report(bot, click).fields}
+    scenario.guild.fetch_channel.side_effect = discord.NotFound(
+        SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel"
+    )
+    fields = {f.name: f.value for f in (await diagnose_report(bot, click)).fields}
     assert fields[bot.t("promotion_diagnose_parent")] == bot.t("promotion_diagnose_text_channel")
 
 

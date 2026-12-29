@@ -146,6 +146,7 @@ def test_nonce_persists_across_restart(protocol):
 async def test_callback_with_real_verifier_and_browser_state(protocol):
     client, params, _ = protocol
     states = States("x" * 32, 1, client.store)
+    previous = states.issue(7, 42)
     state = states.issue(7, 42)
     params["state"] = state
     params["openid.return_to"] = client.callback_url(state)
@@ -162,14 +163,25 @@ async def test_callback_with_real_verifier_and_browser_state(protocol):
         audit=SimpleNamespace(emit=AsyncMock()),
     )
     async with TestClient(TestServer(application(bot))) as browser:
+        login = await browser.get("/login", params={"state": state}, allow_redirects=False)
+        assert login.status == 302
+        cookie = login.cookies["wot_verification"]
+        stale = await browser.get("/login", params={"state": previous}, allow_redirects=False)
+        assert stale.status == 400
+        assert "wot_verification" not in stale.cookies
+        cookies = {"wot_verification": cookie.value}
+        assert (await browser.head("/callback", params=params, cookies=cookies)).status == 405
         response = await browser.get(
             "/callback",
             params=params,
-            cookies={"wot_verification": hashlib.sha256(state.encode()).hexdigest()},
+            cookies=cookies,
         )
         assert response.status == 200
         assert client.store.get(7)["account_id"] == 10
         assert "https://discord.com/channels/1/42" in await response.text()
+        used = await browser.get("/login", params={"state": state}, allow_redirects=False)
+        assert used.status == 400
+        assert "wot_verification" not in used.cookies
 
 
 async def test_login_redirect_and_legacy_callback(protocol):

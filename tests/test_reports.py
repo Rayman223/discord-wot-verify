@@ -73,14 +73,14 @@ def env(tmp_path, request):
 
 
 @pytest.mark.parametrize("state", ["ok", "missing", "hierarchy", "admin"])
-def test_diagnose_visitor_role(env, state):
+async def test_diagnose_visitor_role(env, state):
     bot, _, roles, interaction = env
     bot.config = replace(bot.config, visitor_role_id=4)
     if state != "missing":
         roles[4] = Role(20 if state == "hierarchy" else 4, 4)
         if state == "admin":
             roles[4].permissions = discord.Permissions(administrator=True)
-    report = diagnose_report(bot, interaction)
+    report = await diagnose_report(bot, interaction)
     visitor = next(f for f in report.fields if f.name == bot.t("status_visitor_role"))
     expected = {
         "ok": "diagnose_ok",
@@ -237,7 +237,7 @@ async def test_diagnose_is_private_and_requires_admin_at_runtime(env):
 
 
 @pytest.mark.parametrize("kind", ["missing", "managed", "default", "admin", "hierarchy"])
-def test_diagnose_invalid_player_roles(env, kind):
+async def test_diagnose_invalid_player_roles(env, kind):
     bot, _, roles, interaction = env
     if kind == "missing":
         roles.pop(2)
@@ -254,15 +254,15 @@ def test_diagnose_invalid_player_roles(env, kind):
     else:
         roles[2] = interaction.guild.me.top_role
         key = "diagnose_role_hierarchy"
-    assert bot.t(key) in values(diagnose_report(bot, interaction))
+    assert bot.t(key) in values(await diagnose_report(bot, interaction))
 
 
-def test_diagnose_missing_permissions_and_disabled_contact(env):
+async def test_diagnose_missing_permissions_and_disabled_contact(env):
     bot, _, _, interaction = env
     bot.config = SimpleNamespace(role_id=2, clan_role_id=0, locale=bot.config.locale)
     interaction.guild.me.guild_permissions = discord.Permissions.none()
     interaction.channel.permissions_for = lambda _: discord.Permissions.none()
-    report = diagnose_report(bot, interaction)
+    report = await diagnose_report(bot, interaction)
     for key in (
         "status_disabled",
         "diagnose_grant_roles",
@@ -281,24 +281,24 @@ async def test_reports_restricted_to_configured_guild(env):
         await bot.tree.interaction_check(interaction)
 
 
-def test_diagnose_thread_uses_thread_send_permission(env):
+async def test_diagnose_thread_uses_thread_send_permission(env):
     bot, _, _, interaction = env
     interaction.channel = Mock(spec=discord.Thread)
     interaction.channel.permissions_for.return_value = discord.Permissions(
         view_channel=True, send_messages=True, send_messages_in_threads=False
     )
-    assert bot.t("diagnose_grant_send") in values(diagnose_report(bot, interaction))
+    assert bot.t("diagnose_grant_send") in values(await diagnose_report(bot, interaction))
     interaction.channel.permissions_for.return_value.send_messages_in_threads = True
-    assert bot.t("diagnose_grant_send") not in values(diagnose_report(bot, interaction))
+    assert bot.t("diagnose_grant_send") not in values(await diagnose_report(bot, interaction))
 
 
-def test_diagnose_missing_guild_and_channel(env):
+async def test_diagnose_missing_guild_and_channel(env):
     bot, _, _, interaction = env
     interaction.channel = None
-    assert bot.t("diagnose_channel_unknown") in values(diagnose_report(bot, interaction))
+    assert bot.t("diagnose_channel_unknown") in values(await diagnose_report(bot, interaction))
     interaction.guild = None
     with pytest.raises(ValueError, match="not_ready"):
-        diagnose_report(bot, interaction)
+        await diagnose_report(bot, interaction)
 
 
 async def test_status_pending_cleanup_and_server_owner(env):
@@ -322,19 +322,21 @@ async def test_cooldown_explains_wait_instead_of_admin_permissions(env):
 
 
 @pytest.mark.parametrize("can_read", [True, False])
-def test_diagnose_checks_read_history_for_saved_panel(env, can_read):
+async def test_diagnose_checks_read_history_for_saved_panel(env, can_read):
     bot, _, _, interaction = env
     interaction.channel.permissions_for = lambda _: discord.Permissions(
         view_channel=True, send_messages=True, read_message_history=can_read
     )
-    report = diagnose_report(bot, interaction)
+    report = await diagnose_report(bot, interaction)
     field = next(f for f in report.fields if f.name == bot.t("diagnose_read_history"))
     assert field.value == bot.t("diagnose_ok" if can_read else "diagnose_grant_history")
 
 
 @pytest.mark.parametrize("can_embed", [True, False])
 @pytest.mark.parametrize("thread", [True, False])
-def test_diagnose_checks_effective_embed_permission_in_profile_channel(env, can_embed, thread):
+async def test_diagnose_checks_effective_embed_permission_in_profile_channel(
+    env, can_embed, thread
+):
     bot, _, _, interaction = env
     # A server-level grant does not override a denial in the channel.
     interaction.guild.me.guild_permissions.embed_links = True
@@ -349,6 +351,6 @@ def test_diagnose_checks_effective_embed_permission_in_profile_channel(env, can_
         interaction.channel.permissions_for.return_value = permissions
     else:
         interaction.channel.permissions_for = lambda _: permissions
-    report = diagnose_report(bot, interaction)
+    report = await diagnose_report(bot, interaction)
     field = next(f for f in report.fields if f.name == bot.t("diagnose_embed_links"))
     assert field.value == bot.t("diagnose_ok" if can_embed else "diagnose_grant_embed")

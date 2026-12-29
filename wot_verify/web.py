@@ -160,7 +160,7 @@ def application(bot):
         if not bot.is_ready():
             return render("not_ready", 503)
         state = request.query.get("state", "")
-        # Validate the MAC before issuing redirects; consumption happens only at callback.
+        # A superseded link must not overwrite the current browser cookie.
         try:
             bot.states.inspect(state)
         except ValueError:
@@ -182,10 +182,15 @@ def application(bot):
             return render("not_ready", 503)
         state = request.query.get("state", "")
         cookie = request.cookies.get("wot_verification", "")
-        if len(state) > 256 or not hmac.compare_digest(
-            cookie, hashlib.sha256(state.encode()).hexdigest()
-        ):
+        if len(state) > 256:
             return render("invalid_state", 400)
+        expected = hashlib.sha256(state.encode()).hexdigest()
+        if not cookie.isascii() or not hmac.compare_digest(cookie, expected):
+            try:
+                _, channel_id, _ = bot.states.inspect(state)
+            except ValueError:
+                return render("invalid_state", 400)
+            return render("verification_browser", 400, channel_id)
         channel_id = 0
         try:
             async with bot.lock:
@@ -231,8 +236,8 @@ def application(bot):
             content_type="text/css",
         )
 
-    app.router.add_get("/login", login)
-    app.router.add_get("/callback", callback)
+    app.router.add_get("/login", login, allow_head=False)
+    app.router.add_get("/callback", callback, allow_head=False)
     app.router.add_post("/resync", retry)
     app.router.add_get("/healthz", health)
     app.router.add_get("/assets/return.css", stylesheet)
