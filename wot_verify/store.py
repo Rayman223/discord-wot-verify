@@ -5,6 +5,12 @@ import sqlite3
 import time
 from pathlib import Path
 
+SYNC_INTERVAL = 30 * 86400
+DUE_LINKS = """
+    FROM links AS l LEFT JOIN sync_issues AS s USING (discord_id)
+    WHERE l.synced_at <= ? AND coalesce(s.retry_after, 0) <= ?
+"""
+
 
 class Store:
     def __init__(self, path: str):
@@ -89,6 +95,7 @@ class Store:
                 "UPDATE links SET nickname=?, synced_at=? WHERE discord_id=?",
                 (nickname, int(time.time()), discord_id),
             )
+            self._clear_sync_issues(discord_id)
 
     def import_player(self, discord_id, region, account_id, nickname, *, clan_id=None, tag=None):
         """Import an administrator-reviewed identity without replacing existing links."""
@@ -123,7 +130,7 @@ class Store:
             self.db.execute("DELETE FROM clan_contacts WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM challenges WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM links WHERE discord_id=?", (discord_id,))
-            self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
+            self._clear_sync_issues(discord_id)
             self.db.execute("DELETE FROM retry_sessions WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM verification_notices WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM clan_contact_notices WHERE discord_id=?", (discord_id,))
@@ -153,6 +160,9 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM clan_contacts WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM clan_contact_notices WHERE discord_id=?", (discord_id,))
+            self.db.execute(
+                "DELETE FROM sync_issues WHERE discord_id=? AND kind='clan'", (discord_id,)
+            )
 
     def remember_tag(self, discord_id, suffix):
         with self.db:
@@ -177,11 +187,20 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM clan_tag_state WHERE discord_id=?", (discord_id,))
             self.db.execute("INSERT INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix))
+            self.db.execute(
+                "DELETE FROM sync_issues WHERE discord_id=? AND kind='clan'", (discord_id,)
+            )
 
     def due(self):
+        now = int(time.time())
+        return self.db.execute("SELECT l.* " + DUE_LINKS, (now - SYNC_INTERVAL, now)).fetchall()
+
+    def due_link(self, discord_id):
+        now = int(time.time())
         return self.db.execute(
-            "SELECT * FROM links WHERE synced_at<=?", (int(time.time()) - 30 * 86400,)
-        ).fetchall()
+            "SELECT l.* " + DUE_LINKS + " AND l.discord_id=?",
+            (now - SYNC_INTERVAL, now, discord_id),
+        ).fetchone()
 
     def queue_contact_notice(self, discord_id, region, account_id, clan_id, clan_tag, channel_id):
         with self.db:
@@ -273,8 +292,28 @@ class Store:
             self.db.execute("DELETE FROM retry_sessions WHERE cookie_hash=?", (row["cookie_hash"],))
             return row
 
-    def sync_failure_notice(self, discord_id, now):
+    def record_sync_review(self, discord_id, kind, reason):
+        retry_after = int(time.time()) + SYNC_INTERVAL if kind == "discord" else 0
         with self.db:
+            self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
+            return (
+                self.db.execute(
+                    """INSERT INTO sync_issues VALUES (?, ?, ?, ?)
+                   ON CONFLICT(discord_id) DO UPDATE SET
+                       kind=excluded.kind, reason=excluded.reason, retry_after=excluded.retry_after
+                   WHERE kind != excluded.kind OR reason != excluded.reason
+                      OR retry_after != excluded.retry_after""",
+                    (discord_id, kind, reason, retry_after),
+                ).rowcount
+                == 1
+            )
+
+    def sync_failure_notice(self, discord_id, now, reason="unknown"):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO sync_issues VALUES (?, 'technical', ?, 0)",
+                (discord_id, reason),
+            )
             self.db.execute(
                 "INSERT INTO audit_failures VALUES (?, 1, 0) "
                 "ON CONFLICT(discord_id) DO UPDATE SET failures=failures+1",
@@ -291,7 +330,11 @@ class Store:
 
     def clear_sync_failures(self, discord_id):
         with self.db:
-            self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
+            self._clear_sync_issues(discord_id)
+
+    def _clear_sync_issues(self, discord_id):
+        self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
+        self.db.execute("DELETE FROM sync_issues WHERE discord_id=?", (discord_id,))
 
     def contacts_page(self, page, size=5):
         total = self.db.execute("SELECT count(*) FROM clan_contacts").fetchone()[0]

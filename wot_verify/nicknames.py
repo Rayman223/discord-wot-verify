@@ -5,6 +5,20 @@ import re
 _CANDLES = re.compile("🕯[\ufe0e\ufe0f]?(?:x[1-9][0-9]*(?![0-9A-Za-z_]))?")
 
 
+def display_name(member):
+    return member.nick or getattr(member, "display_name", None)
+
+
+def nickname_limit(member):
+    guild = getattr(member, "guild", None)
+    if member.id == getattr(guild, "owner_id", None):
+        return "owner"
+    me = getattr(guild, "me", None)
+    if me is not None and member.top_role >= me.top_role:
+        return "hierarchy"
+    return None
+
+
 def without_birthday_candles(nickname):
     """Ignore candle decorations without modifying the actual Discord nickname."""
     if nickname is None:

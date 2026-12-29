@@ -13,7 +13,7 @@ from .audit import AuditJournal
 from .birthdays import Birthdays
 from .contacts import register_contacts_command
 from .i18n import t
-from .nicknames import without_birthday_candles, without_managed_tag
+from .nicknames import display_name, nickname_limit, without_birthday_candles, without_managed_tag
 from .notices import VerificationNotices
 from .openid import OpenID
 from .profile import register_profile_command
@@ -26,6 +26,15 @@ from .wargaming import CONTACT_RANKS, Wargaming
 
 log = logging.getLogger(__name__)
 DISCORD_IO_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
+
+
+class SyncReview(ValueError):
+    """Expected restriction with a public translation key and a fixed diagnostic code."""
+
+    def __init__(self, message, kind, reason):
+        super().__init__(message)
+        self.kind = kind
+        self.reason = reason
 
 
 class LoginView(discord.ui.View):
@@ -174,16 +183,57 @@ class VerifyBot(discord.Client):
         return role
 
     async def sync(self, row):
-        member = None
+        discord_id = row["discord_id"]
+        step = "member"
         try:
-            member = await self.member(row["discord_id"])
-            await self._sync(row, member)
+            member = await self.member(discord_id)
+            step = "wg_nickname"
+            nickname = await self.wg.nickname(row["account_id"])
+            suffix = ""
+            if self.store.contact(discord_id) and any(
+                role.id == getattr(self.config, "clan_role_id", 0) for role in member.roles
+            ):
+                step = "wg_clan"
+                tagged = await self.contact_nickname(row, nickname)
+                suffix = tagged[len(nickname) :]
+                self.store.remember_tag(discord_id, suffix)
+
+            step = "player_role"
+            role = self.role(member)
+            if not any(r.id == self.config.role_id for r in getattr(member, "roles", ())):
+                await member.add_roles(role, reason="Wargaming account verification")
+            step = "visitor_role"
+            await self.sync_visitor_role(member, player=True)
+            step = "nickname"
+            await self.sync_nickname(row, member, nickname, suffix)
+        except SyncReview as exc:
+            changed = self.store.record_sync_review(discord_id, exc.kind, exc.reason)
+            if changed:
+                log.info("Sync limited: member=%s reason=%s", discord_id, exc.reason)
+                if exc.kind == "clan":
+                    await self.audit.emit("clan_review", discord_id)
+            raise
         except (*DISCORD_IO_ERRORS, ValueError) as exc:
-            if member is None and isinstance(exc, discord.NotFound):
-                # Retained links for departed members are normal, not incidents.
-                self.store.clear_sync_failures(row["discord_id"])
-            elif self.store.sync_failure_notice(row["discord_id"], int(time.time())):
-                await self.audit.emit("sync_failed", row["discord_id"])
+            if step == "member" and isinstance(exc, discord.NotFound) and exc.code in (0, 10007):
+                self.store.clear_sync_failures(discord_id)
+                log.debug("Sync skipped: member=%s reason=absent", discord_id)
+                raise
+            # Exception text can contain service responses or credentials.
+            log.warning(
+                "Sync failed: member=%s step=%s error=%s status=%s code=%s",
+                discord_id,
+                step,
+                type(exc).__name__,
+                exc.status if isinstance(exc, discord.HTTPException) else None,
+                exc.code
+                if isinstance(exc, discord.HTTPException) and type(exc.code) is int
+                else None,
+            )
+            if self.store.sync_failure_notice(discord_id, int(time.time()), step):
+                await self.audit.emit("sync_failed", discord_id)
+            if step == "nickname" and isinstance(exc, DISCORD_IO_ERRORS):
+                key = "nickname_blocked" if isinstance(exc, discord.Forbidden) else "nickname_error"
+                raise ValueError(key) from None
             raise
 
     async def sync_visitor_role(self, member, *, player):
@@ -205,49 +255,31 @@ class VerifyBot(discord.Client):
         elif not player and not has_visitor:
             await member.add_roles(role, reason="Visitor role restored after player role removal")
 
-    async def _sync(self, row, member):
-        nickname = await self.wg.nickname(row["account_id"])
-        suffix = ""
-        is_contact = self.store.contact(row["discord_id"]) and any(
-            role.id == getattr(self.config, "clan_role_id", 0) for role in member.roles
-        )
-        if is_contact:
-            base_nickname = nickname
-            nickname = await self.contact_nickname(row, nickname)
-            suffix = nickname[len(base_nickname) :]
-            self.store.remember_tag(member.id, suffix)
-        await member.add_roles(self.role(member), reason="Wargaming account verification")
-        await self.sync_visitor_role(member, player=True)
+    async def sync_nickname(self, row, member, nickname, suffix):
         await self.birthdays.collect([row])
-        target = self.birthdays.prepare_nickname(row, nickname, current=member.nick)
+        target = self.birthdays.prepare_nickname(row, nickname + suffix, current=member.nick)
+        current = display_name(member)
+        if not self.birthdays.enabled:
+            current = without_birthday_candles(current)
         try:
-            current = (
-                member.nick if self.birthdays.enabled else without_birthday_candles(member.nick)
-            )
             if current != target:
+                if limit := nickname_limit(member):
+                    raise SyncReview("nickname_blocked", "discord", limit)
                 await member.edit(nick=target, reason="Wargaming nickname synchronization")
-        except discord.Forbidden:
+        except (*DISCORD_IO_ERRORS, SyncReview):
             await self.notices.send(row, nickname_pending=True)
-            if is_contact:
+            if suffix:
                 await self.notices.send(
                     row, contact=True, nickname_pending=True, clan_tag=suffix[2:-1]
                 )
-            raise ValueError("nickname_blocked") from None
-        except DISCORD_IO_ERRORS:
-            await self.notices.send(row, nickname_pending=True)
-            if is_contact:
-                await self.notices.send(
-                    row, contact=True, nickname_pending=True, clan_tag=suffix[2:-1]
-                )
-            raise ValueError("nickname_error") from None
-        if is_contact:
+            raise
+        if suffix:
             self.store.confirm_tag(member.id, suffix)
         else:
             self.store.clear_tags(member.id)
-        self.store.mark_synced(member.id, nickname)
-        self.store.clear_sync_failures(member.id)
+        self.store.mark_synced(member.id, nickname + suffix)
         await self.notices.send(row)
-        if is_contact:
+        if suffix:
             await self.notices.send(row, contact=True, clan_tag=suffix[2:-1])
 
     def contact_role(self, member):
@@ -268,18 +300,15 @@ class VerifyBot(discord.Client):
     async def contact_nickname(self, row, nickname):
         membership = await self.wg.clan_membership(row["account_id"])
         contact = self.store.contact(row["discord_id"])
-        if (
-            membership is None
-            or membership[1] not in CONTACT_RANKS
-            or (
-                contact
-                and (contact["region"], contact["clan_id"]) != (row["region"], membership[0])
-            )
+        if membership is None or (
+            contact and (contact["region"], contact["clan_id"]) != (row["region"], membership[0])
         ):
-            raise ValueError("clan_review")
+            raise SyncReview("clan_review", "clan", "clan_changed")
+        if membership[1] not in CONTACT_RANKS:
+            raise SyncReview("clan_review", "clan", "rank_lost")
         result = f"{nickname} [{membership[2]}]"
         if len(result) > 32:
-            raise ValueError("clan_name_long")
+            raise SyncReview("clan_name_long", "clan", "clan_name_long")
         return result
 
     async def claim_contact(self, discord_id, *, channel_id=0):
@@ -321,9 +350,9 @@ class VerifyBot(discord.Client):
             await self.audit.emit("contact_added", discord_id)
         try:
             target = self.birthdays.prepare_nickname(row, nickname, current=member.nick)
-            current = (
-                member.nick if self.birthdays.enabled else without_birthday_candles(member.nick)
-            )
+            current = display_name(member)
+            if not self.birthdays.enabled:
+                current = without_birthday_candles(current)
             if current != target:
                 await member.edit(nick=target, reason="Clan contact nickname")
         except DISCORD_IO_ERRORS:
@@ -478,13 +507,15 @@ class VerifyBot(discord.Client):
     async def monthly_sync(self):
         for row in self.store.due():
             async with self.lock:
-                current = self.store.get(row["discord_id"])
+                # Another command may have completed or deferred this sync while we waited.
+                current = self.store.due_link(row["discord_id"])
                 if current is None:
                     continue
                 try:
                     await self.sync(current)
                 except (*DISCORD_IO_ERRORS, ValueError):
-                    log.warning("Periodic sync failed for Discord member %s", row["discord_id"])
+                    # sync() already records the outcome for all entry points.
+                    pass
             await asyncio.sleep(1)
 
     @monthly_sync.before_loop
@@ -656,7 +687,8 @@ class VerifyBot(discord.Client):
                 message = self.t("admin_only")
             else:
                 message = self.t("error")
-            log.warning("Command failed: %s", type(original).__name__)
+            if not isinstance(original, SyncReview):
+                log.warning("Command failed: %s", type(original).__name__)
             if interaction.response.is_done():
                 await interaction.followup.send(message, ephemeral=True)
             else:

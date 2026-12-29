@@ -25,7 +25,14 @@ def page(key, status=200, *, guild_id, channel_id=0, locale="en", retry_token=""
         "page_success"
         if key == "success"
         else "page_partial"
-        if key in {"linked_incomplete", "nickname_blocked", "nickname_error"}
+        if key
+        in {
+            "linked_incomplete",
+            "nickname_blocked",
+            "nickname_error",
+            "clan_review",
+            "clan_name_long",
+        }
         else "page_error"
     )
     form = ""
@@ -83,7 +90,12 @@ def application(bot):
             retry_token=retry_token,
         )
 
-    def partial(key, discord_id, channel_id, *, previous=None):
+    def partial(exc, discord_id, channel_id, *, previous=None):
+        key = str(exc) if isinstance(exc, ValueError) else "linked_incomplete"
+        if key in {"clan_review", "clan_name_long"}:
+            return render(key, 409, channel_id)
+        if key not in {"nickname_blocked", "nickname_error"}:
+            key = "linked_incomplete"
         attempts = previous["attempts"] + 1 if previous is not None else 0
         expires_at = previous["expires_at"] if previous is not None else int(time.time()) + 600
         row = bot.store.get(discord_id)
@@ -144,11 +156,8 @@ def application(bot):
                 try:
                     await bot.sync(row)
                 except (discord.HTTPException, aiohttp.ClientError, OSError, ValueError) as exc:
-                    key = str(exc) if isinstance(exc, ValueError) else "linked_incomplete"
-                    if key not in {"nickname_blocked", "nickname_error"}:
-                        key = "linked_incomplete"
                     response = partial(
-                        key, session["discord_id"], session["channel_id"], previous=session
+                        exc, session["discord_id"], session["channel_id"], previous=session
                     )
                 else:
                     response = render("success", channel_id=session["channel_id"])
@@ -212,11 +221,7 @@ def application(bot):
                 try:
                     await bot.sync(bot.store.get(discord_id))
                 except (discord.HTTPException, aiohttp.ClientError, OSError, ValueError) as exc:
-                    log.warning("Discord verification update failed for member %s", discord_id)
-                    key = str(exc) if isinstance(exc, ValueError) else "linked_incomplete"
-                    if key not in {"nickname_blocked", "nickname_error"}:
-                        key = "linked_incomplete"
-                    response = partial(key, discord_id, channel_id)
+                    response = partial(exc, discord_id, channel_id)
                 else:
                     response = render("success", channel_id=channel_id)
         except ValueError as exc:

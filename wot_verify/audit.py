@@ -6,7 +6,9 @@ import aiohttp
 import discord
 
 log = logging.getLogger(__name__)
-EVENTS = frozenset({"linked", "unlinked", "contact_added", "contact_removed", "sync_failed"})
+EVENTS = frozenset(
+    {"linked", "unlinked", "contact_added", "contact_removed", "sync_failed", "clan_review"}
+)
 
 
 class AuditJournal:

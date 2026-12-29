@@ -312,6 +312,10 @@ async def test_commands_private_runtime_permissions_and_report_translation(env, 
     message = env.interaction.followup.send.return_value
     final = message.edit.call_args.kwargs
     text = "\n".join(final["view"].pages)
+    title = "admin_stats_title" if name == "stats" else "admin_preview"
+    assert final["embed"].title == env.bot.t(title)
+    note = "admin_stats_note" if name == "stats" else "admin_read_only"
+    assert env.bot.t(note) in final["content"]
     assert "attachments" not in final
     assert "file" not in env.interaction.followup.send.call_args.kwargs
     assert len(final["embed"]) <= 6000
@@ -885,6 +889,78 @@ def test_report_lists_error_names_and_omits_matches_and_success_events(env):
     env.bot.wg.lookup.assert_not_awaited()
 
 
+async def test_report_groups_stored_outcomes_and_current_anomalies(env):
+    store = env.bot.store
+    for i, name in enumerate(("Owner", "Contact", "Player", "Legacy"), 1):
+        member = env.add(i, name, roles=(2, 3) if i == 2 else (2,), account_id=100 + i)
+        store.link(i, "eu", 100 + i, name)
+        if i == 1:
+            member.nick = "Old"
+            env.guild.owner_id = member.id
+        if i == 2:
+            member.nick = "Contact [TAG]"
+            env.clans[102] = (42, "private", "TAG")
+            store.reserve_contact(2, "eu", 42)
+    store.record_sync_review(1, "discord", "owner")
+    store.record_sync_review(2, "clan", "rank_lost")
+    store.sync_failure_notice(3, 10, "visitor_role")
+    with store.db:
+        store.db.execute("INSERT INTO audit_failures VALUES (4, 86, 0)")
+    before = list(store.db.iterdump())
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    local = local_statistics(store, 4_000_000)
+    assert local["sync_discord"] == local["sync_clan"] == local["sync_technical"] == 1
+    assert local["failures"] == 2 and local["due"] == 3
+    view = ReportView(env.bot, local, inspection)
+    view.index = len(view.pages) - 1
+    assert view.embed().title == env.bot.t("admin_errors_title")
+    contact, legacy, owner, player = view.embed().description.strip().split("\n\n")
+    assert env.bot.t("admin_check_contact") in contact
+    assert contact.count(env.bot.t("metric_rank_lost")) == 1
+    assert env.bot.t("admin_sync_legacy").format(count=86) in legacy
+    assert env.bot.t("sync_owner") in owner and env.bot.t("admin_check_nickname") in owner
+    assert "• " + env.bot.t("metric_nickname_mismatch") in owner
+    assert env.bot.t("sync_visitor_role") in player and env.bot.t("admin_check_logs") in player
+    assert list(store.db.iterdump()) == before
+
+
+async def test_hierarchy_and_expected_tag_are_visible_before_first_sync(env):
+    member = env.add(name="Player", roles=(2, 3))
+    member.top_role = 22
+    env.guild.me = SimpleNamespace(top_role=17)
+    env.bot.store.link(7, "eu", 100, "Player")
+    env.bot.store.reserve_contact(7, "eu", 42)
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert env.bot.t("sync_hierarchy") in card
+    assert env.bot.t("status_expected_nickname") in card
+    assert discord.utils.escape_markdown("Player [TAG]") in card
+    assert env.bot.t("admin_check_nickname") in card
+
+
+async def test_paginated_errors_keep_each_player_and_action_together(env):
+    inspection = Inspection(env.bot)
+    inspection.reviews = [
+        Review(i, f"Player{i}", {2}, nickname="*" * 4000, reasons=["identity_conflict"])
+        for i in range(50)
+    ]
+    view = ReportView(env.bot, {}, inspection)
+    details = [
+        p
+        for p, title in zip(view.pages, view.titles, strict=True)
+        if title == env.bot.t("admin_errors_title")
+    ]
+    assert len(details) > 1
+    assert sum(page.count("Discord ID ") for page in details) == 50
+    for page in details:
+        assert len(page) <= 4096
+        for card in page.strip().split("\n\n"):
+            assert card.startswith("**Player")
+            assert card.endswith("→ " + env.bot.t("admin_check_identity"))
+
+
 def test_report_distinguishes_unknown_and_stored_wot_names(env):
     env.bot.store.link(9, "eu", 200, "SavedPlayer")
     inspection = Inspection(env.bot)
@@ -911,7 +987,9 @@ def test_error_names_cannot_inject_mentions_markdown_or_extra_lines(env):
     ]
     lines = report_lines(env.bot, {}, inspection)
     details = lines[lines.index(env.bot.t("admin_errors_title")) + 1 :]
-    assert len(details) == 1 and "\n" not in details[0]
+    assert len(details) == 1
+    assert len(details[0].splitlines()) == 4
+    assert "Discord ID 7" in details[0].splitlines()[0]
     assert "<@175972964527767553>" not in details[0] and "@everyone" not in details[0]
     assert "**Discord**" not in details[0]
     assert discord.utils.escape_markdown(nickname) in details[0]
