@@ -227,8 +227,12 @@ class Birthdays:
             return None
         current = display_name(member)
         base = without_birthday_candles(current)
-        target = self.prepare_nickname(row, base, current=member.nick, now=now)
         age = birthday_age(self.store.created_at(row["region"], row["account_id"]), local.date())
+        if member.nick is None and (not age or not base):
+            # There is no server nickname to clean and no decoration to add.
+            self.store.forget(guild_id, discord_id)
+            return (row, age, False) if age else None
+        target = self.prepare_nickname(row, base, current=member.nick, now=now)
         if age and target == base:
             # Even the compact form exceeds the limit: leave Discord untouched,
             # including any existing decoration, but still announce the birthday.

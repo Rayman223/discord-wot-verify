@@ -119,6 +119,19 @@ async def test_contact_review_preserves_reservation_and_alerts_once(bot, members
     assert not client.store.db.execute("SELECT * FROM clan_sync_reviews").fetchall()
 
 
+async def test_oversized_contact_name_emits_specific_alert_once(bot):
+    client, member = bot
+    await client.claim_contact(10)
+    client.wg.nickname.return_value = "P" * 27
+    client.audit.emit = AsyncMock()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="clan_name_long"):
+            await client.sync(client.store.get(10))
+    client.audit.emit.assert_awaited_once_with("clan_name_long", 10)
+    assert client.store.contact(10)["clan_id"] == 42
+    member.remove_roles.assert_not_awaited()
+
+
 async def test_personnel_officer_contact_can_resync(bot):
     client, member = bot
     client.wg.clan_membership.return_value = (42, "personnel_officer", "TAG")

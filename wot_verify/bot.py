@@ -211,7 +211,8 @@ class VerifyBot(discord.Client):
             if changed:
                 log.info("Sync limited: member=%s reason=%s", discord_id, exc.reason)
                 if exc.kind == "clan":
-                    await self.audit.emit("clan_review", discord_id)
+                    event = "clan_name_long" if exc.reason == "clan_name_long" else "clan_review"
+                    await self.audit.emit(event, discord_id)
             raise
         except (*DISCORD_IO_ERRORS, ValueError) as exc:
             if step == "member" and isinstance(exc, discord.NotFound) and exc.code in (0, 10007):
@@ -255,17 +256,25 @@ class VerifyBot(discord.Client):
         elif not player and not has_visitor:
             await member.add_roles(role, reason="Visitor role restored after player role removal")
 
+    def nickname_update(self, row, member, base):
+        target = self.birthdays.prepare_nickname(row, base, current=member.nick)
+        current = display_name(member)
+        # Never create a server nickname just to strip personal candles.
+        if not self.birthdays.enabled or (member.nick is None and target == base):
+            current = without_birthday_candles(current)
+        return target if current != target else None
+
     async def sync_nickname(self, row, member, nickname, suffix):
         await self.birthdays.collect([row])
-        target = self.birthdays.prepare_nickname(row, nickname + suffix, current=member.nick)
-        current = display_name(member)
-        if not self.birthdays.enabled:
-            current = without_birthday_candles(current)
+        target = self.nickname_update(row, member, nickname + suffix)
         try:
-            if current != target:
+            if target is not None:
                 if limit := nickname_limit(member):
-                    raise SyncReview("nickname_blocked", "discord", limit)
-                await member.edit(nick=target, reason="Wargaming nickname synchronization")
+                    # The birthday job handles decorations independently of identity sync.
+                    if without_birthday_candles(display_name(member)) != nickname + suffix:
+                        raise SyncReview("nickname_blocked", "discord", limit)
+                else:
+                    await member.edit(nick=target, reason="Wargaming nickname synchronization")
         except (*DISCORD_IO_ERRORS, SyncReview):
             await self.notices.send(row, nickname_pending=True)
             if suffix:
@@ -349,11 +358,8 @@ class VerifyBot(discord.Client):
         if current is None:
             await self.audit.emit("contact_added", discord_id)
         try:
-            target = self.birthdays.prepare_nickname(row, nickname, current=member.nick)
-            current = display_name(member)
-            if not self.birthdays.enabled:
-                current = without_birthday_candles(current)
-            if current != target:
+            target = self.nickname_update(row, member, nickname)
+            if target is not None:
                 await member.edit(nick=target, reason="Clan contact nickname")
         except DISCORD_IO_ERRORS:
             await self.notices.send(row, contact=True, nickname_pending=True)

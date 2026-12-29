@@ -296,7 +296,17 @@ class Store:
         with self.db:
             self._reset_failure_count(discord_id)
             if kind == "clan":
-                self.db.execute("DELETE FROM sync_issues WHERE discord_id=?", (discord_id,))
+                # The clan check precedes the rename. Keep an unexpired hierarchy
+                # deadline even if a failed lookup temporarily replaced its reason.
+                self.db.execute(
+                    "DELETE FROM sync_issues WHERE discord_id=? AND retry_after<=?",
+                    (discord_id, int(time.time())),
+                )
+                self.db.execute(
+                    """UPDATE sync_issues SET kind='discord', reason='deferred'
+                       WHERE discord_id=? AND kind='technical'""",
+                    (discord_id,),
+                )
                 return (
                     self.db.execute(
                         """INSERT INTO clan_sync_reviews VALUES (?, ?)

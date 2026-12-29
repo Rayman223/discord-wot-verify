@@ -134,6 +134,28 @@ def test_discord_deferral_survives_restart_and_expires_after_30_days(tmp_path):
     db.close()
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_clan_review_keeps_original_rename_deadline(store, interrupted):
+    store.link(7, "eu", 100, "Player")
+    store.reserve_contact(7, "eu", 42)
+    start = 4_000_000
+    with patch("wot_verify.store.time.time", return_value=start):
+        store.record_sync_review(7, "discord", "owner")
+    with patch("wot_verify.store.time.time", return_value=start + 86400):
+        if interrupted:
+            store.sync_failure_notice(7, start + 86400, "wg_clan")
+        assert store.record_sync_review(7, "clan", "rank_lost")
+        assert not store.due() and not store.due_link(7)
+        issue = store.db.execute("SELECT * FROM sync_issues WHERE discord_id=7").fetchone()
+        assert issue["kind"] == "discord"
+        assert issue["reason"] == ("deferred" if interrupted else "owner")
+        assert issue["retry_after"] == start + 30 * 86400
+    with patch("wot_verify.store.time.time", return_value=start + 30 * 86400):
+        assert store.due_link(7) is not None
+        assert not store.record_sync_review(7, "clan", "rank_lost")
+        assert not store.db.execute("SELECT * FROM sync_issues").fetchall()
+
+
 def test_failed_nickname_edit_after_hierarchy_change_lifts_deferral(store):
     store.link(7, "eu", 100, "Player")
     store.record_sync_review(7, "discord", "hierarchy")

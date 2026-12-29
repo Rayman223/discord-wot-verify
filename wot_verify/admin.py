@@ -100,8 +100,9 @@ class Review:
 
 
 class Inspection:
-    def __init__(self, bot):
+    def __init__(self, bot, *, now=None):
         self.bot = bot
+        self.started_at = int(time.time()) if now is None else now
         self.metrics = dict.fromkeys(LIVE_KEYS, 0)
         self.reviews = []
         self.complete = False
@@ -118,7 +119,7 @@ class Inspection:
             self.issues = {
                 row["discord_id"]: row
                 for row in bot.store.db.execute(
-                    """SELECT discord_id, kind, reason, failures, clan_reason FROM links
+                    """SELECT discord_id, kind, reason, retry_after, failures, clan_reason FROM links
                        LEFT JOIN sync_issues USING (discord_id)
                        LEFT JOIN audit_failures USING (discord_id)
                        LEFT JOIN clan_sync_reviews USING (discord_id)
@@ -488,17 +489,19 @@ def report_name(name):
 def review_action(reasons, kind, linked):
     if "identity_conflict" in reasons:
         return "admin_check_identity"
-    if "visitor_failed" in reasons:
-        return "admin_check_visitor"
+    if "unsafe_role" in reasons:
+        return "admin_check_logs"
     if "clan_name_long" in reasons:
         return "admin_check_length"
     if reasons & {"role_without_reservation", "reservation_without_role"}:
         return "admin_check_reservation"
-    if reasons & {"rank_lost", "clan_changed", "contact_conflict"} or kind == "clan":
+    if reasons & {"rank_lost", "clan_changed", "contact_conflict"}:
         return "admin_check_contact"
     if "linked_absent" in reasons:
         return "admin_check_absent"
-    if kind == "technical" or "unsafe_role" in reasons:
+    if "visitor_failed" in reasons:
+        return "admin_check_visitor"
+    if kind == "technical":
         return "admin_check_logs"
     if "wg_unknown" in reasons or "changed_during_scan" in reasons:
         return "admin_check_again"
@@ -521,6 +524,8 @@ def error_cards(bot, inspection):
         member = inspection.members.get(review.member_id)
         has_contact = getattr(bot.config, "clan_role_id", 0) in review.roles
         reserved = review.member_id in inspection.contacts or "contacts_imported" in review.reasons
+        if member and has_contact and bot.config.role_id not in review.roles:
+            reasons.append("contact_without_player")
         if (
             member
             and (stored or reasons)
@@ -559,7 +564,7 @@ def error_cards(bot, inspection):
         ):
             target = f"{review.nickname} [{review.clan[2]}]"
             if len(target) > 32:
-                clan_reason = "clan_name_long"
+                reasons.append("clan_name_long")
             elif "tag_mismatch" in reasons:
                 card.append(f"{bot.t('status_expected_nickname')} · {report_name(target)}")
         kind = None
@@ -568,12 +573,13 @@ def error_cards(bot, inspection):
                 "metric_" + clan_reason if clan_reason in REPORT_ERRORS else "sync_" + clan_reason
             )
             card.append(bot.t("admin_sync_clan").format(detail=detail))
-            kind = "clan"
         if issue and (issue["kind"] or issue["failures"]):
             kind = issue["kind"] or "legacy"
             reason = issue["reason"] or "unknown"
             detail = bot.t("sync_" + reason)
             card.append(bot.t("admin_sync_" + kind).format(detail=detail, count=issue["failures"]))
+            if (issue["retry_after"] or 0) > inspection.started_at:
+                card.append(bot.t("admin_sync_retry").format(timestamp=issue["retry_after"]))
         if stored and member and "nickname_mismatch" in reasons:
             limit = nickname_limit(member)
             if limit and kind != "discord":
@@ -582,10 +588,12 @@ def error_cards(bot, inspection):
                     kind = "discord"
         for reason in reasons:
             if reason != clan_reason:
-                card.append("• " + bot.t("metric_" + reason))
+                label = "sync_clan_name_long" if reason == "clan_name_long" else "metric_" + reason
+                card.append("• " + bot.t(label))
         if absent:
             reasons.append("linked_absent")
-        if clan_reason:
+        # Use the saved clan finding for advice only if the live check was inconclusive.
+        if clan_reason and review.clan is None and "clan_changed" not in reasons:
             reasons.append(clan_reason)
         action = review_action(
             set(reasons), kind, stored is not None or "imported" in review.reasons
@@ -696,8 +704,9 @@ def register_admin_commands(bot):
         running, last_started = True, time.monotonic()
         try:
             log.info("Admin operation started: import=%s apply=%s", importing, confirm)
-            local = local_statistics(bot.store, int(time.time()))
-            inspection = Inspection(bot)
+            now = int(time.time())
+            local = local_statistics(bot.store, now)
+            inspection = Inspection(bot, now=now)
             view = ReportView(bot, local, importing=importing)
             async with asyncio.timeout(DISCORD_TIMEOUT):
                 message = await interaction.followup.send(

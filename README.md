@@ -63,7 +63,7 @@ Administrator IDs are entered as text to avoid rounding large Discord IDs. Give 
 
 The daily job checks links with no successful synchronization or a last success at least 30 days ago. It skips redundant role assignments and compares the effective Discord display name, including when there is no server nickname. A matching name needs no edit, even for the server owner.
 
-When a rename is necessary but the member owns the server or ranks at least as high as the bot, the next automatic attempt is deferred for 30 days. The last success date stays unchanged. After a manual correction, the member can use `/resync` without waiting for the scheduled check. If that request fails before the nickname check, the bot records the technical error and keeps the existing deadline. Technical failures and clan reviews remain eligible for the next daily check once due.
+When a rename is necessary but the member owns the server or ranks at least as high as the bot, the next automatic attempt is deferred for 30 days. Birthday candles alone never trigger this deferral. The last success date stays unchanged during a deferral. After a manual correction, the member can use `/resync` without waiting for the scheduled check. A technical error or clan review before the nickname check preserves the original deadline. Technical failures and clan reviews remain eligible for the next daily check once due.
 
 The bot keeps links for departed members and quietly checks for their return. On rejoin it restores the player role and suggests `/resync` by DM. Members with closed DMs can use the command in the server.
 
@@ -97,7 +97,7 @@ The report includes:
 
 - **Players and clans:** linked players, clan contacts, represented clans and linked players with or without a contact reservation.
 - **Synchronization:** never synchronized, synchronized within 30 days, due for periodic synchronization, and the oldest/latest successful synchronization in UTC. Deferred renames are excluded from the due count.
-- **Failures:** Discord hierarchy limits, clan reviews and technical errors have separate counts. Failure totals and alert counters include retained failures from older versions until each link is reassessed. Recording an alert is not proof of delivery.
+- **Failures:** Active Discord hierarchy deferrals, clan reviews and technical errors have separate counts. A player can appear in more than one count. The card shows when automatic checks can resume, even if a manual lookup failed in the meantime. Failure totals and alert counters include retained failures from older versions until each link is reassessed. Recording an alert is not proof of delivery.
 - **Confirmations:** retained player/contact messages delivered or pending, separately. These are retained records, not lifetime totals.
 - **Web verification:** valid/expired challenges, unexpired/expired retry sessions, usable/waiting/exhausted retries, and retained OpenID nonces. Exhausted sessions are counted separately within unexpired sessions.
 - **Technical state:** saved panels, tracked tags and affected members, potential tag cleanup without a reservation, orphan contact reservations, applied migrations and logical SQLite size excluding WAL/SHM files.
