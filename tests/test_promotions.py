@@ -495,12 +495,15 @@ async def test_persistent_moderation_restricts_access_and_applies_one_decision(s
     lost_role.response.send_message.assert_awaited_once_with(
         scenario.bot.t("promotion_mod_only"), ephemeral=True
     )
+    thread.messages[0].edit.assert_not_awaited()
 
-    first = scenario.interaction(user=scenario.staff, thread=thread)
+    other_staff = SimpleNamespace(id=9, roles=[scenario.moderator])
+    first = scenario.interaction(user=other_staff, thread=thread)
     second = scenario.interaction(user=scenario.staff, thread=thread)
     await asyncio.gather(view.children[0].callback(first), form.on_submit(second))
     row = scenario.bot.promotions.store.for_thread(1, thread.id)
     assert row["decision"] == "accepted" and row["closed"] and row["role_granted"]
+    thread.messages[0].edit.assert_awaited_once_with(view=None)
     scenario.member.add_roles.assert_awaited_once()
     assert scenario.contributor == scenario.member.add_roles.await_args.args[0]
     assert len(thread.messages) == 2
@@ -510,6 +513,59 @@ async def test_persistent_moderation_restricts_access_and_applies_one_decision(s
         "parse": [],
     }
     thread.edit.assert_not_awaited()
+
+
+async def test_refusal_removes_buttons_before_archiving_and_rejects_late_click(scenario):
+    thread = await scenario.submit()
+    view = PromotionDecisionView(scenario.bot.promotions)
+    click = scenario.interaction(user=scenario.staff, thread=thread)
+    await view.children[1].callback(click)
+    form = click.response.send_modal.await_args.args[0]
+    click.message.edit.assert_not_awaited()
+
+    async def remove_buttons(*, view):
+        assert view is None
+        assert "Hors sujet" in thread.messages[1].embeds[0].description
+        thread.edit.assert_not_awaited()
+
+    click.message.edit.side_effect = remove_buttons
+    form.reason._value = "Hors sujet"
+    await form.on_submit(scenario.interaction(user=scenario.staff, thread=thread))
+    click.message.edit.assert_awaited_once_with(view=None)
+    assert thread.locked and thread.archived
+
+    late = scenario.interaction(
+        user=SimpleNamespace(id=9, roles=[scenario.moderator]), thread=thread
+    )
+    await view.children[0].callback(late)
+    late.response.send_message.assert_awaited_once_with(
+        scenario.bot.t("promotion_closed"), ephemeral=True
+    )
+    scenario.member.add_roles.assert_not_awaited()
+    assert len(thread.messages) == 2
+
+
+@pytest.mark.parametrize("decision", ["accepted", "refused"])
+async def test_failed_button_removal_does_not_reopen_decision(scenario, decision, caplog):
+    thread = await scenario.submit()
+    service = scenario.bot.promotions
+    click = scenario.interaction(user=scenario.staff, thread=thread)
+    click.message.edit.side_effect = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions"
+    )
+    await service.decide(
+        click, click.message, decision, "Hors sujet" if decision == "refused" else None
+    )
+
+    assert "Could not remove buttons" in caplog.text
+    assert service.store.for_thread(1, thread.id)["closed"]
+    assert thread.archived == thread.locked == (decision == "refused")
+    late = scenario.interaction(user=scenario.staff, thread=thread)
+    await service.ask_reason(late)
+    late.response.send_message.assert_awaited_once_with(
+        scenario.bot.t("promotion_closed"), ephemeral=True
+    )
+    assert len(thread.messages) == 2
 
 
 async def test_refusal_posts_reason_before_lock_and_retry_uses_the_same_reason(scenario):
@@ -522,14 +578,23 @@ async def test_refusal_posts_reason_before_lock_and_retry_uses_the_same_reason(s
     form.reason._value = "Ajoutez un exemple de contenu WoT."
     edit = thread.edit.side_effect
     thread.edit.side_effect = TimeoutError
-    await form.on_submit(scenario.interaction(user=scenario.staff, thread=thread))
+    submission = scenario.interaction(user=scenario.staff, thread=thread)
+    await form.on_submit(submission)
+    submission.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_archive_failed"), ephemeral=True
+    )
     assert "Ajoutez un exemple" in thread.messages[1].embeds[0].description
     assert service.store.open_request(1, scenario.member.id)["published"]
+    retry_view = staff_click.message.edit.await_args.kwargs["view"]
+    (retry_button,) = retry_view.children
+    assert retry_button.label == scenario.bot.t("promotion_retry_archive")
+    assert retry_button.custom_id == view.children[1].custom_id
 
     scenario.reopen()
     thread.edit.side_effect = edit
     retry = scenario.interaction(user=scenario.staff, thread=thread)
     await PromotionDecisionView(scenario.bot.promotions).children[1].callback(retry)
+    assert retry.message.edit.await_args.kwargs == {"view": None}
     assert thread.locked and thread.archived
     assert len(thread.messages) == 2
     assert scenario.bot.promotions.store.open_request(1, scenario.member.id) is None
@@ -537,6 +602,45 @@ async def test_refusal_posts_reason_before_lock_and_retry_uses_the_same_reason(s
 
     await scenario.bot.promotions.submit(scenario.interaction(), ("WoT", "Version corrigée", ""))
     assert len(scenario.channels) == 2
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_panel_finishes_published_refusal_without_a_retry_button(scenario, interrupted):
+    thread = await scenario.submit()
+    click = scenario.interaction(user=scenario.staff, thread=thread)
+    service = scenario.bot.promotions
+    edit = thread.edit.side_effect
+    if interrupted:
+        thread.edit.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await service.decide(click, click.message, "refused", "Hors sujet")
+        click.message.edit.assert_awaited_once_with(view=None)
+    else:
+        thread.edit.side_effect = TimeoutError
+        click.message.edit.side_effect = [None, TimeoutError]
+        await service.decide(click, click.message, "refused", "Hors sujet")
+        click.followup.send.assert_awaited_once_with(
+            scenario.bot.t("promotion_archive_failed"), ephemeral=True
+        )
+        click.message.edit.side_effect = None
+
+    assert service.store.open_request(1, scenario.member.id)["published"]
+    scenario.reopen()
+    thread.edit.side_effect = edit
+    thread.get_partial_message.return_value = click.message
+    panel = scenario.interaction()
+    await scenario.bot.promotions.start(panel)
+
+    panel.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_start_again"), ephemeral=True
+    )
+    thread.get_partial_message.assert_called_once_with(click.message.id)
+    assert thread.locked and thread.archived
+    assert click.message.edit.await_args.kwargs == {"view": None}
+    assert len(thread.messages) == 2
+    row = scenario.bot.promotions.store.for_thread(1, thread.id)
+    assert row["closed"] and row["moderator_id"] == scenario.staff.id
+    assert row["decision"] == "refused" and row["reason"] == "Hors sujet"
 
 
 async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
@@ -550,6 +654,7 @@ async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
     await PromotionDecisionView(scenario.bot.promotions).children[0].callback(fail)
     assert scenario.bot.t("promotion_role_failed") == fail.followup.send.await_args.args[0]
     assert scenario.bot.promotions.store.open_request(1, member.id)["decision"] is None
+    fail.message.edit.assert_not_awaited()
     thread.send.assert_awaited_once()
 
     member.add_roles.side_effect = None
@@ -564,6 +669,7 @@ async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
     await PromotionDecisionView(scenario.bot.promotions).children[0].callback(accept)
     assert scenario.bot.promotions.store.open_request(1, member.id)["role_granted"]
     assert scenario.bot.t("promotion_decision_retry") == accept.followup.send.await_args.args[0]
+    accept.message.edit.assert_not_awaited()
     scenario.reopen()
     await (
         PromotionDecisionView(scenario.bot.promotions)
@@ -571,6 +677,7 @@ async def test_failed_grant_and_lost_notification_can_be_retried(scenario):
         .callback(scenario.interaction(user=staff, thread=thread))
     )
     assert member.add_roles.await_count == 2
+    accept.message.edit.assert_awaited_once_with(view=None)
     assert len(thread.messages) == 2 and thread.send.await_count == 2
     assert scenario.bot.promotions.store.open_request(1, member.id) is None
 
