@@ -3,7 +3,13 @@
 import discord
 
 from .nicknames import without_birthday_candles
-from .promotions import channel_checks, contributor_problem, parent_is_text
+from .promotions import (
+    IO_ERRORS,
+    channel_checks,
+    contributor_problem,
+    parent_is_text,
+    promotion_parent,
+)
 from .wargaming import CONTACT_RANKS
 
 
@@ -123,7 +129,7 @@ async def status_report(bot, discord_id):
     return report
 
 
-def diagnose_report(bot, interaction):
+async def diagnose_report(bot, interaction):
     guild = interaction.guild
     me = guild.me if guild is not None else None
     if guild is None or me is None:
@@ -174,7 +180,11 @@ def diagnose_report(bot, interaction):
             name=bot.t("diagnose_channel"), value=bot.t("diagnose_channel_unknown"), inline=False
         )
     else:
-        channel_permissions = channel.permissions_for(me)
+        # Thread.permissions_for requires a cached parent, even for an interaction.
+        if isinstance(channel, discord.Thread) and channel.parent is None:
+            channel_permissions = interaction.app_permissions
+        else:
+            channel_permissions = channel.permissions_for(me)
         check("diagnose_view_channel", channel_permissions.view_channel, "diagnose_grant_view")
         check(
             "diagnose_read_history",
@@ -195,13 +205,20 @@ def diagnose_report(bot, interaction):
     )
     config = bot.config
     if getattr(config, "promotions_enabled", False):
-        parent = guild.get_channel(config.promotion_channel_id)
+        parent = None
+        advice = "promotion_diagnose_text_channel"
+        try:
+            parent = await promotion_parent(guild, config.promotion_channel_id)
+        except discord.NotFound:
+            pass
+        except discord.Forbidden:
+            advice = "promotion_diagnose_grant_access"
+        except IO_ERRORS:
+            advice = "diagnose_channel_unknown"
         moderator = guild.get_role(config.moderator_role_id)
         problem = contributor_problem(guild, config)
         check("promotion_diagnose_contributor", problem is None, problem)
-        check(
-            "promotion_diagnose_parent", parent_is_text(parent), "promotion_diagnose_text_channel"
-        )
+        check("promotion_diagnose_parent", parent_is_text(parent), advice)
         if parent_is_text(parent):
             for label, problem in channel_checks(parent, me, moderator):
                 check(label, problem is None, problem)

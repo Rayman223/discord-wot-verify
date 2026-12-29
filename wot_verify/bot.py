@@ -560,7 +560,7 @@ class VerifyBot(discord.Client):
         @app_commands.checks.has_permissions(administrator=True)
         async def diagnose(interaction: discord.Interaction):
             await interaction.response.defer(ephemeral=True)
-            report = diagnose_report(self, interaction)
+            report = await diagnose_report(self, interaction)
             await interaction.followup.send(embed=report, ephemeral=True)
 
         @self.tree.command(description=self.t("command_admin_contact_remove"))

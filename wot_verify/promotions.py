@@ -16,6 +16,17 @@ def parent_is_text(channel):
     return isinstance(channel, discord.TextChannel) and channel.type == discord.ChannelType.text
 
 
+async def promotion_parent(guild, channel_id):
+    channel = guild.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except discord.InvalidData:
+            # A different guild or an unsupported channel type is not a deletion.
+            return None
+    return channel
+
+
 def contributor_problem(guild, config, *, check_grant=True):
     role = guild.get_role(config.contributor_role_id)
     if role is None:
@@ -265,17 +276,16 @@ class Promotions:
             return "promotion_start_again", {}
 
         channel_id = row["channel_id"] if row else config.promotion_channel_id
-        parent = guild.get_channel(channel_id)
-        if parent is None:
-            try:
-                parent = await guild.fetch_channel(channel_id)
-            except discord.NotFound:
-                if row and thread is None and channel_id != config.promotion_channel_id:
-                    self.store.close(row["id"])
-                    return "promotion_start_again", {}
-            except discord.Forbidden:
-                log.warning("Promotion channel %s: promotion_diagnose_grant_access", channel_id)
-                return "promotion_unavailable", {}
+        try:
+            parent = await promotion_parent(guild, channel_id)
+        except discord.NotFound:
+            if row and thread is None and channel_id != config.promotion_channel_id:
+                self.store.close(row["id"])
+                return "promotion_start_again", {}
+            parent = None
+        except discord.Forbidden:
+            log.warning("Promotion channel %s: promotion_diagnose_grant_access", channel_id)
+            return "promotion_unavailable", {}
         if not parent_is_text(parent):
             log.warning("Promotion channel %s: promotion_diagnose_text_channel", channel_id)
             return "promotion_unavailable", {}

@@ -262,8 +262,8 @@ requirements when a moderator accepts a request. Players can still submit
 requests while an administrator fixes role assignment permissions.
 
 If a request is unavailable, run `/diagnose` and check the bot log for the
-failed role or channel check. The bot queries Discord directly when the
-promotion channel is missing from its cache.
+failed role or channel check. Both the promotion button and `/diagnose`
+query Discord directly when the promotion channel is missing from the cache.
 
 The bot mentions the configured moderator role in the thread. Moderators can
 approve to grant **Contributor**, or refuse with a reason visible to the member
