@@ -427,15 +427,32 @@ async def test_stats_timeout_before_wg_check_does_not_suggest_resync(env):
     assert list(store.db.iterdump()) == before
 
 
-async def test_import_rejects_foreign_region_identity(env):
-    env.add()
-    env.bot.store.link(7, "com", 100, "Player")
+@pytest.mark.parametrize("region", ["com", "asia"])
+@pytest.mark.parametrize("absent_contact", [False, True])
+async def test_import_rejects_foreign_region_identity(env, region, absent_contact):
+    store = env.bot.store
+    store.link(7, region, 100, "Player")
+    if absent_contact:
+        store.reserve_contact(7, region, 42)
+    else:
+        env.add(roles=(2, 4))
+    before = list(store.db.iterdump())
     inspection = Inspection(env.bot)
     await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    assert region.upper() in card and "EU" in card
+    assert env.bot.t("admin_check_region") in card
+    assert "/stats" not in card and "/resync" not in card
     await inspection.apply()
+    assert report_lines(env.bot, {}, inspection, applying=True)[-1] == card
     assert inspection.metrics["wg_unknown"] == 1
+    assert inspection.metrics["imported"] == 0
+    env.bot.wg.lookup.assert_awaited_once_with([], [], clan_ids=[])
+    env.bot.wg.find_exact.assert_not_awaited()
     env.bot.wg.nickname.assert_not_awaited()
     env.bot.wg.clan_membership.assert_not_awaited()
+    env.bot.sync_visitor_role.assert_not_awaited()
+    assert list(store.db.iterdump()) == before
 
 
 async def test_import_rechecks_unique_constraints_after_scan(env):

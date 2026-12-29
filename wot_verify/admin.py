@@ -592,6 +592,15 @@ def error_cards(bot, inspection):
             rename_blocked = bool(limit) or (me is None and kind == "discord")
             if limit and (kind != "discord" or issue["reason"] != limit):
                 card.append("• " + bot.t("sync_" + limit))
+        wrong_region = stored is not None and stored["region"] != bot.config.region
+        if wrong_region:
+            detail = bot.t("admin_wrong_region").format(
+                stored=report_name(stored["region"].upper()), allowed=bot.config.region.upper()
+            )
+            card.append("• " + detail)
+            # Keep the unavailable count, but show the specific cause on this card.
+            if "wg_unknown" in reasons:
+                reasons.remove("wg_unknown")
         for reason in reasons:
             if reason != clan_reason:
                 label = "sync_clan_name_long" if reason == "clan_name_long" else "metric_" + reason
@@ -601,7 +610,9 @@ def error_cards(bot, inspection):
         # Use the saved clan finding for advice only if the live check was inconclusive.
         if clan_reason and review.clan is None and "clan_changed" not in reasons:
             reasons.append(clan_reason)
-        if review.member_id in unchecked and not absent:
+        if wrong_region:
+            action = "admin_check_region"
+        elif review.member_id in unchecked and not absent:
             action = "admin_check_again"
         else:
             action = review_action(set(reasons), kind, linked, rename_blocked=rename_blocked)

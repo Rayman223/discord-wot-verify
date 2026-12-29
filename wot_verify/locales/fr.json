@@ -291,6 +291,8 @@
   "admin_check_reservation": "Faire vérifier le rôle contact et la réservation par la modération avant de modifier le pseudo.",
   "admin_check_logs": "Consulter les journaux du bot et /diagnose.",
   "admin_check_again": "Relancer le contrôle dans /stats.",
+  "admin_wrong_region": "Compte lié en région {stored}. Seuls les comptes de la région {allowed} sont acceptés sur ce serveur.",
+  "admin_check_region": "Demander à un administrateur de vérifier la liaison du compte.",
   "admin_check_nickname": "Demander au membre de corriger son pseudo puis de lancer /resync.",
   "admin_check_resync": "Demander au membre de lancer /resync.",
   "admin_wot_stored": "WoT enregistré",

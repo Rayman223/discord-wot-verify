@@ -291,6 +291,8 @@
   "admin_check_reservation": "Ask a moderator to verify the contact role and reservation before changing the nickname.",
   "admin_check_logs": "Check the bot logs and /diagnose.",
   "admin_check_again": "Run /stats again.",
+  "admin_wrong_region": "The linked account is in the {stored} region. This server only accepts accounts from the {allowed} region.",
+  "admin_check_region": "Ask an administrator to review the account link.",
   "admin_check_nickname": "Ask the member to correct their nickname and run /resync.",
   "admin_check_resync": "Ask the member to run /resync.",
   "admin_wot_stored": "Stored WoT",
