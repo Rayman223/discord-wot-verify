@@ -267,8 +267,11 @@ query Discord directly when the promotion channel is missing from the cache.
 
 The bot mentions the configured moderator role in the thread. Moderators can
 approve to grant **Contributor**, or refuse with a reason visible to the member
-before the thread is locked and archived. Approved threads follow the channel's
-normal auto-archive behavior. Requests and decisions survive bot restarts.
+before the thread is locked and archived. Once the decision is posted, the bot
+removes **Accept** and **Refuse** from the original message. If archiving a
+refused request fails, moderators can use **Retry archiving** without sending
+the reason again. Approved threads follow the channel's normal auto-archive
+behavior. Requests and decisions survive bot restarts.
 If a role update fails, moderators can retry **Accept** after correcting the
 Discord configuration.
 

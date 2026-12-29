@@ -149,26 +149,26 @@ class RefusalForm(discord.ui.Modal):
 
 
 class PromotionDecisionView(discord.ui.View):
-    def __init__(self, service):
+    def __init__(self, service, *, retry_archive=False):
         super().__init__(timeout=None)
         self.service = service
-        for key, custom_id, style, callback in (
-            (
-                "promotion_accept",
-                "wot:promotion-accept:v1",
-                discord.ButtonStyle.success,
-                self.accept,
-            ),
-            (
-                "promotion_refuse",
-                "wot:promotion-refuse:v1",
-                discord.ButtonStyle.danger,
-                self.refuse,
-            ),
-        ):
-            button = discord.ui.Button(label=service.bot.t(key), custom_id=custom_id, style=style)
-            button.callback = callback
-            self.add_item(button)
+        t = service.bot.t
+        if not retry_archive:
+            accept = discord.ui.Button(
+                label=t("promotion_accept"),
+                custom_id="wot:promotion-accept:v1",
+                style=discord.ButtonStyle.success,
+            )
+            accept.callback = self.accept
+            self.add_item(accept)
+        # The persistent refusal handler resumes a saved refusal without asking for a reason.
+        refuse = discord.ui.Button(
+            label=t("promotion_retry_archive" if retry_archive else "promotion_refuse"),
+            custom_id="wot:promotion-refuse:v1",
+            style=discord.ButtonStyle.secondary if retry_archive else discord.ButtonStyle.danger,
+        )
+        refuse.callback = self.refuse
+        self.add_item(refuse)
 
     async def accept(self, interaction):
         await self.service.decide(interaction, interaction.message, "accepted")
@@ -545,14 +545,24 @@ class Promotions:
                     nonce=f"pr:{row['id']}",
                 )
             self.store.mark_published(row["id"])
-        if refused:
-            await thread.edit(locked=True, archived=True)
+        if not refused:
+            # A restart after removing the buttons must not leave an approval open.
             self.store.close(row["id"])
-            return "promotion_refused_done"
-
-        self.store.close(row["id"])
         try:
             await message.edit(view=None)
         except IO_ERRORS:
             log.warning("Could not remove buttons from promotion %s", row["id"])
-        return "promotion_accepted_done"
+        if not refused:
+            return "promotion_accepted_done"
+
+        try:
+            await thread.edit(locked=True, archived=True)
+        except IO_ERRORS:
+            # Keep the saved decision retryable even after a bot restart.
+            retry = PromotionDecisionView(self, retry_archive=True)
+            retry.stop()
+            await message.edit(view=retry)
+            log.warning("Could not archive refused promotion %s", row["id"])
+            return "promotion_archive_failed"
+        self.store.close(row["id"])
+        return "promotion_refused_done"
