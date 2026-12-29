@@ -127,6 +127,9 @@ class Birthdays:
         member = await self.bot.member(discord_id)
         current = display_name(member)
         base = without_birthday_candles(current)
+        if member.nick is None and not base:
+            # The global name already shows candles and has no identity to decorate.
+            return False, False
         target = self.decorated_nickname(base, age)
         has_candles = base != current
         if target == base:

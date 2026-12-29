@@ -262,6 +262,24 @@ async def test_contact_review_takes_priority_over_visitor_retry_after_import(env
     assert "/resync" not in card
 
 
+@pytest.mark.parametrize("visitor", [False, True])
+async def test_imported_owner_with_case_mismatch_needs_manual_rename(env, visitor):
+    member = env.add(name="player", roles=(2, 4) if visitor else (2,))
+    env.guild.owner_id = member.id
+    env.accounts["player"] = (100, "Player")
+    env.bot.sync_visitor_role.side_effect = ValueError("discord_error")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    assert env.bot.t("admin_check_identity") in report_lines(env.bot, {}, inspection)[-1]
+    await inspection.apply()
+    assert env.bot.store.get(member.id)["nickname"] == "Player"
+    card = report_lines(env.bot, {}, inspection, applying=True)[-1]
+    assert env.bot.t("sync_owner") in card
+    action = "admin_check_visitor_blocked" if visitor else "admin_check_nickname"
+    assert card.strip().endswith(env.bot.t(action))
+    member.edit.assert_not_awaited()
+
+
 async def test_visitor_failure_keeps_imported_link(env):
     env.add(roles=(2, 4))
     env.bot.sync_visitor_role.side_effect = ValueError("discord_error")
@@ -388,6 +406,25 @@ async def test_wrong_server_and_timeout_release_operation(env, monkeypatch):
     await env.bot.tree.get_command("stats").callback(env.interaction)
     final = env.interaction.followup.send.return_value.edit.call_args.kwargs
     assert env.bot.t("admin_partial") in "\n".join(final["view"].pages)
+
+
+async def test_stats_timeout_before_wg_check_does_not_suggest_resync(env):
+    member = env.add(name="Player")
+    member.nick = "Old"
+    env.guild.owner_id = member.id
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.record_sync_review(7, "discord", "owner")
+    before = list(store.db.iterdump())
+    env.bot.wg.lookup.side_effect = TimeoutError
+    await env.bot.tree.get_command("stats").callback(env.interaction)
+    final = env.interaction.followup.send.return_value.edit.call_args.kwargs
+    assert env.bot.t("admin_partial") in final["content"]
+    card = final["view"].pages[-1]
+    assert "Old" in card and env.bot.t("sync_owner") in card
+    assert env.bot.t("admin_check_again") in card
+    assert "/resync" not in card
+    assert list(store.db.iterdump()) == before
 
 
 async def test_import_rejects_foreign_region_identity(env):
@@ -1088,6 +1125,29 @@ async def test_oversized_tagged_name_requires_manual_review(env, recorded):
     assert card.count(env.bot.t("sync_clan_name_long")) == 1
     assert "/contacts" not in card
     assert env.bot.t("status_expected_nickname") not in card
+
+
+@pytest.mark.parametrize("can_rename", [True, False])
+async def test_advice_after_hierarchy_change_uses_current_permissions(env, can_rename):
+    member = env.add(name="Player")
+    member.nick = "Old"
+    member.top_role = 10
+    env.guild.me = SimpleNamespace(
+        top_role=17, guild_permissions=discord.Permissions(manage_nicknames=can_rename)
+    )
+    store = env.bot.store
+    store.link(7, "eu", 100, "Player")
+    store.record_sync_review(7, "discord", "hierarchy")
+    inspection = Inspection(env.bot)
+    await inspection.scan(env.guild)
+    card = report_lines(env.bot, {}, inspection)[-1]
+    deadline = inspection.issues[7]["retry_after"]
+    assert env.bot.t("admin_sync_discord").format(detail=env.bot.t("sync_hierarchy")) in card
+    assert env.bot.t("admin_sync_retry").format(timestamp=deadline) in card
+    assert (env.bot.t("sync_missing_nickname_permission") in card) is not can_rename
+    action = "admin_check_resync" if can_rename else "admin_check_nickname"
+    assert card.strip().endswith(env.bot.t(action))
+    assert store.due_link(7) is None
 
 
 async def test_hierarchy_and_expected_tag_are_visible_before_first_sync(env):

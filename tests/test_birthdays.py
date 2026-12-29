@@ -288,6 +288,25 @@ async def test_preview_uses_real_nickname_fallback_and_forces_non_birthday(
     env.channel.send.assert_not_awaited()
 
 
+async def test_preview_announces_without_creating_a_candle_only_server_nickname(env):
+    member = env.add(nickname=None)
+    member.display_name = "🕯️🕯"
+    interaction = SimpleNamespace(
+        guild_id=1,
+        user=member,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await env.bot.tree.get_command("admin_birthday_preview").callback(interaction, years=14)
+    interaction.followup.send.assert_awaited_once()
+    content = interaction.followup.send.await_args.args[0]
+    assert env.service.announcement_line(member.id, 14) in content
+    assert env.bot.t("birthday_preview_nickname_failed") not in content
+    assert env.service.store.decoration(1, member.id) is None
+    await env.service.tick(now=NOW + timedelta(days=1))
+    member.edit.assert_not_awaited()
+
+
 async def test_preview_reports_failed_rename_and_still_publishes_candles(env):
     member = env.add()
     member.edit.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason=""), "SECRET")

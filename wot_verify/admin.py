@@ -486,7 +486,7 @@ def report_name(name):
     return safe_text(" ".join(name.split())[:64])
 
 
-def review_action(reasons, kind, linked):
+def review_action(reasons, kind, linked, *, rename_blocked):
     if "identity_conflict" in reasons:
         return "admin_check_identity"
     if "unsafe_role" in reasons:
@@ -500,12 +500,12 @@ def review_action(reasons, kind, linked):
     if "linked_absent" in reasons:
         return "admin_check_absent"
     if "visitor_failed" in reasons:
-        return "admin_check_visitor"
+        return "admin_check_visitor_blocked" if rename_blocked else "admin_check_visitor"
     if kind == "technical":
         return "admin_check_logs"
     if "wg_unknown" in reasons or "changed_during_scan" in reasons:
         return "admin_check_again"
-    if kind == "discord" and "nickname_mismatch" in reasons:
+    if rename_blocked:
         return "admin_check_nickname"
     return "admin_check_resync" if linked else "admin_check_identity"
 
@@ -513,7 +513,8 @@ def review_action(reasons, kind, linked):
 def error_cards(bot, inspection):
     reviews = {review.member_id: review for review in inspection.reviews}
     # A partial scan may not have reached a player with a stored failure.
-    for member_id in inspection.issues.keys() - reviews.keys():
+    unchecked = inspection.issues.keys() - reviews.keys()
+    for member_id in unchecked:
         member = inspection.members.get(member_id)
         name = display_name(member) if member else ""
         reviews[member_id] = Review(member_id, name, role_ids(member) if member else set())
@@ -521,6 +522,7 @@ def error_cards(bot, inspection):
         reasons = [key for key in dict.fromkeys(review.reasons) if key in REPORT_ERRORS]
         issue = inspection.issues.get(review.member_id)
         stored = inspection.links.get(review.member_id)
+        linked = stored is not None or "imported" in review.reasons
         member = inspection.members.get(review.member_id)
         has_contact = getattr(bot.config, "clan_role_id", 0) in review.roles
         reserved = review.member_id in inspection.contacts or "contacts_imported" in review.reasons
@@ -580,12 +582,16 @@ def error_cards(bot, inspection):
             card.append(bot.t("admin_sync_" + kind).format(detail=detail, count=issue["failures"]))
             if (issue["retry_after"] or 0) > inspection.started_at:
                 card.append(bot.t("admin_sync_retry").format(timestamp=issue["retry_after"]))
-        if stored and member and "nickname_mismatch" in reasons:
+        rename_blocked = False
+        if linked and member and "nickname_mismatch" in reasons:
             limit = nickname_limit(member)
-            if limit and kind != "discord":
+            me = getattr(member.guild, "me", None)
+            if not limit and me is not None and not me.guild_permissions.manage_nicknames:
+                limit = "missing_nickname_permission"
+            # Keep the last restriction for context, but prefer current permissions for advice.
+            rename_blocked = bool(limit) or (me is None and kind == "discord")
+            if limit and (kind != "discord" or issue["reason"] != limit):
                 card.append("• " + bot.t("sync_" + limit))
-                if kind in (None, "legacy"):
-                    kind = "discord"
         for reason in reasons:
             if reason != clan_reason:
                 label = "sync_clan_name_long" if reason == "clan_name_long" else "metric_" + reason
@@ -595,9 +601,10 @@ def error_cards(bot, inspection):
         # Use the saved clan finding for advice only if the live check was inconclusive.
         if clan_reason and review.clan is None and "clan_changed" not in reasons:
             reasons.append(clan_reason)
-        action = review_action(
-            set(reasons), kind, stored is not None or "imported" in review.reasons
-        )
+        if review.member_id in unchecked and not absent:
+            action = "admin_check_again"
+        else:
+            action = review_action(set(reasons), kind, linked, rename_blocked=rename_blocked)
         card.append("→ " + bot.t(action))
         yield "\n".join(card) + "\n"
 
