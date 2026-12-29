@@ -6,7 +6,11 @@ La connexion utilise OpenID 2.0 directement, à la manière de Battle-Conquest. 
 
 Le bouton crée un état signé valable dix minutes, lié au membre et au salon Discord. `/login` le valide et pose un cookie sécurisé avant de rediriger vers `https://wargaming.net/id/openid/`, endpoint annoncé dans le document XRDS de `https://wargaming.net/id/`. Le fournisseur est fixé dans le code ; aucune URL reçue du navigateur ne sert de destination HTTP de vérification.
 
-Au retour sur `/callback`, le serveur vérifie le cookie, consomme l'état à usage unique, puis contrôle : namespace OpenID 2.0, mode `id_res`, endpoint exact, URL `return_to` exacte avec l'état signé, identité WG identique au `claimed_id`, région explicite compatible avec la configuration, champs obligatoires couverts par la signature et nonce daté à moins de cinq minutes. Les paramètres dupliqués sont refusés.
+Chaque nouveau lien remplace le précédent pour ce membre. Avant toute redirection, `/login` vérifie dans SQLite que le lien est encore actif. Ouvrir un ancien lien ne remplace donc plus le cookie de la connexion en cours. Seules les requêtes GET peuvent démarrer ou terminer la vérification.
+
+Au retour sur `/callback`, si le lien est actif mais que le cookie manque ou ne correspond pas, le joueur peut rouvrir le dernier lien Discord avec les cookies autorisés et terminer la connexion dans le même navigateur. Le lien reste utilisable jusqu'à son expiration.
+
+Une fois le cookie vérifié, le serveur consomme l'état à usage unique, puis contrôle le namespace OpenID 2.0, le mode `id_res`, l'endpoint exact, l'URL `return_to` exacte avec l'état signé, l'identité WG identique au `claimed_id`, la région explicite compatible avec la configuration, les champs obligatoires couverts par la signature et le nonce daté à moins de cinq minutes. Les paramètres dupliqués sont refusés.
 
 La signature est vérifiée par POST `check_authentication` vers l'endpoint WG fixé, via HTTPS et sans suivre de redirection. La réponse doit annoncer le namespace OpenID et `is_valid:true` ; elle est limitée à 4 Kio. Les erreurs réseau et les assertions invalides affichent une erreur sans journaliser les paramètres sensibles.
 

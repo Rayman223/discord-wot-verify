@@ -16,7 +16,7 @@ def parent_is_text(channel):
     return isinstance(channel, discord.TextChannel) and channel.type == discord.ChannelType.text
 
 
-def contributor_problem(guild, config):
+def contributor_problem(guild, config, *, check_grant=True):
     role = guild.get_role(config.contributor_role_id)
     if role is None:
         return "diagnose_role_missing"
@@ -28,9 +28,9 @@ def contributor_problem(guild, config):
         in {config.moderator_role_id, config.role_id, config.clan_role_id, config.visitor_role_id}
     ):
         return "diagnose_role_invalid"
-    if role >= guild.me.top_role:
+    if check_grant and role >= guild.me.top_role:
         return "diagnose_role_hierarchy"
-    if not guild.me.guild_permissions.manage_roles:
+    if check_grant and not guild.me.guild_permissions.manage_roles:
         return "diagnose_grant_roles"
     return None
 
@@ -183,6 +183,7 @@ class Promotions:
         if interaction.guild_id != self.bot.config.guild_id:
             return "wrong_server"
         if not getattr(self.bot.config, "promotions_enabled", False):
+            log.warning("Promotion requests disabled: promotion_diagnose_partial")
             return "promotion_unavailable"
         return None
 
@@ -260,9 +261,27 @@ class Promotions:
                     self.store.close(row["id"])
                     row = None
                     thread = None
-        replacing_message = row is not None and thread is not None and row["message_id"] is not None
+        if row is None and fields is None:
+            return "promotion_start_again", {}
+
+        channel_id = row["channel_id"] if row else config.promotion_channel_id
+        parent = guild.get_channel(channel_id)
+        if parent is None:
+            try:
+                parent = await guild.fetch_channel(channel_id)
+            except discord.NotFound:
+                if row and thread is None and channel_id != config.promotion_channel_id:
+                    self.store.close(row["id"])
+                    return "promotion_start_again", {}
+            except discord.Forbidden:
+                log.warning("Promotion channel %s: promotion_diagnose_grant_access", channel_id)
+                return "promotion_unavailable", {}
+        if not parent_is_text(parent):
+            log.warning("Promotion channel %s: promotion_diagnose_text_channel", channel_id)
+            return "promotion_unavailable", {}
+
+        replacing_message = thread is not None and row["message_id"] is not None
         if replacing_message:
-            parent = guild.get_channel(row["channel_id"])
             if not await self.can_read_thread(thread, parent, member):
                 return "promotion_thread_access_lost", {}
             try:
@@ -271,25 +290,19 @@ class Promotions:
                 pass
             else:
                 return "promotion_existing", {"url": thread.jump_url}
-        if row is None and fields is None:
-            return "promotion_start_again", {}
-
-        channel_id = row["channel_id"] if row else config.promotion_channel_id
-        parent = guild.get_channel(channel_id)
-        if row and thread is None and parent is None and channel_id != config.promotion_channel_id:
-            try:
-                parent = await guild.fetch_channel(channel_id)
-            except discord.NotFound:
-                self.store.close(row["id"])
-                return "promotion_start_again", {}
+        # Contributor hierarchy and Manage Roles are checked when accepting the request.
+        if guild.me is None:
+            return "not_ready", {}
+        if not replacing_message:
+            problem = contributor_problem(guild, config, check_grant=False)
+            if problem:
+                log.warning("Promotion contributor role: %s", problem)
+                return "promotion_unavailable", {}
         moderator = guild.get_role(config.moderator_role_id)
-        if (
-            not parent_is_text(parent)
-            or guild.me is None
-            or (not replacing_message and contributor_problem(guild, config))
-            or any(error for _, error in channel_checks(parent, guild.me, moderator))
-        ):
-            return "promotion_unavailable", {}
+        for _, error in channel_checks(parent, guild.me, moderator):
+            if error:
+                log.warning("Promotion channel %s: %s", channel_id, error)
+                return "promotion_unavailable", {}
         member_permissions = parent.permissions_for(member)
         if not member_permissions.view_channel or not member_permissions.read_message_history:
             return "promotion_no_channel_access", {}
@@ -340,8 +353,6 @@ class Promotions:
         return "promotion_submitted", {"url": thread.jump_url}
 
     async def can_read_thread(self, thread, parent, member):
-        if parent is None:
-            return False
         permissions = parent.permissions_for(member)
         if not (permissions.view_channel and permissions.read_message_history):
             return False

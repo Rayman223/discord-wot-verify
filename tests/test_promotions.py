@@ -270,6 +270,54 @@ async def test_panel_form_submission_and_repeat_reuses_private_thread(scenario):
     assert all(button.custom_id != "wot:promotion:v1" for button in LoginView(bot).children)
 
 
+async def test_uncached_parent_is_fetched_for_submission_and_repeat(scenario):
+    scenario.guild.get_channel = lambda channel_id: None
+    scenario.guild.fetch_channel.side_effect = lambda channel_id: (
+        scenario.parent if channel_id == 12 else scenario.channels[channel_id]
+    )
+    thread = await scenario.submit()
+    click = scenario.interaction()
+    await LoginView(scenario.bot).children[-1].callback(click)
+    assert thread.jump_url in click.followup.send.await_args.args[0]
+    scenario.parent.create_thread.assert_awaited_once()
+
+
+@pytest.mark.parametrize("problem", ["permission", "hierarchy"])
+async def test_grant_permission_is_only_required_when_accepting(scenario, problem):
+    if problem == "permission":
+        scenario.me.guild_permissions.manage_roles = False
+    else:
+        scenario.contributor.position = 30
+    thread = await scenario.submit()
+    accept = PromotionDecisionView(scenario.bot.promotions).children[0].callback
+    attempt = scenario.interaction(user=scenario.staff, thread=thread)
+    await accept(attempt)
+    scenario.member.add_roles.assert_not_awaited()
+    attempt.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_role_failed"), ephemeral=True
+    )
+    scenario.me.guild_permissions.manage_roles = True
+    scenario.contributor.position = 2
+    await accept(scenario.interaction(user=scenario.staff, thread=thread))
+    scenario.member.add_roles.assert_awaited_once()
+
+
+@pytest.mark.parametrize("problem", ["promotion_diagnose_grant_threads", "diagnose_role_invalid"])
+async def test_required_promotion_checks_are_logged(scenario, caplog, problem):
+    if problem == "diagnose_role_invalid":
+        scenario.contributor.permissions.administrator = True
+    else:
+        scenario.bot_perms.create_private_threads = False
+    click = scenario.interaction()
+    await scenario.bot.promotions.submit(click, ("WoT", "Tank guides", ""))
+    click.followup.send.assert_awaited_once_with(
+        scenario.bot.t("promotion_unavailable"), ephemeral=True
+    )
+    scenario.parent.create_thread.assert_not_awaited()
+    assert problem in caplog.text
+    assert "Tank guides" not in caplog.text
+
+
 @pytest.mark.parametrize("recorded_message", [True, False])
 async def test_panel_directs_member_who_left_thread_to_moderation(scenario, recorded_message):
     thread = await scenario.submit()

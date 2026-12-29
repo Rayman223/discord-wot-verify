@@ -34,6 +34,13 @@ class Store:
                 "INSERT INTO challenges VALUES (?, ?, ?)", (nonce, discord_id, expires_at)
             )
 
+    def has_challenge(self, nonce, discord_id, now):
+        row = self.db.execute(
+            "SELECT 1 FROM challenges WHERE nonce=? AND discord_id=? AND expires_at>?",
+            (nonce, discord_id, now),
+        ).fetchone()
+        return row is not None
+
     def consume(self, nonce, discord_id, now):
         with self.db:
             return (

@@ -240,7 +240,7 @@ Migrations 005–007 run automatically at startup and preserve existing links. A
 
 ## Content promotion requests
 
-Members can use **Request a promotion** on the verification panel to submit a title,
+Members with the **Player** role can use **Request a promotion** on the verification panel to submit a title,
 description and optional link for World of Tanks content. The bot confirms privately
 and creates one private thread per pending request. Clicking the panel button again
 returns the existing thread link when the member has access. Members who have lost
@@ -257,7 +257,13 @@ in the promotion channel. The moderation role needs **View Channel**,
 The role must be mentionable or the bot must be permitted to mention it. Applicants
 need **View Channel** and **Read Message History**, plus **Send Messages in
 Threads** if they should be able to reply. Give the bot **Manage Roles** and
-place its highest role above **Contributor**.
+place its highest role above **Contributor**. The bot checks these last two
+requirements when a moderator accepts a request. Players can still submit
+requests while an administrator fixes role assignment permissions.
+
+If a request is unavailable, run `/diagnose` and check the bot log for the
+failed role or channel check. The bot queries Discord directly when the
+promotion channel is missing from its cache.
 
 The bot mentions the configured moderator role in the thread. Moderators can
 approve to grant **Contributor**, or refuse with a reason visible to the member

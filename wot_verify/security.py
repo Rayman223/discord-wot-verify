@@ -25,6 +25,12 @@ class States:
         return user
 
     def inspect(self, token):
+        user, channel, nonce = self._validate(token)
+        if not self.store.has_challenge(nonce, user, int(time.time())):
+            raise ValueError("invalid_state")
+        return user, channel, nonce
+
+    def _validate(self, token):
         """Validate signed navigation context; accept existing ten-minute links too."""
         try:
             payload, signature = token.rsplit(".", 1)
@@ -49,7 +55,7 @@ class States:
             raise ValueError("invalid_state") from None
 
     def consume_details(self, token):
-        user, channel, nonce = self.inspect(token)
+        user, channel, nonce = self._validate(token)
         if not self.store.consume(nonce, user, int(time.time())):
             raise ValueError("invalid_state")
         return user, channel

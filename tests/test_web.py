@@ -82,6 +82,21 @@ async def test_bad_assertion_and_missing_browser_cookie(env):
     assert response.status == 400
 
 
+@pytest.mark.parametrize("cookie", ["", "wrong"])
+async def test_browser_mismatch_explains_recovery_and_keeps_link_valid(env, cookie):
+    bot, client = env
+    state = bot.states.issue(7, 42)
+    response = await client.get(
+        "/callback", params={"state": state}, cookies={"wot_verification": cookie}
+    )
+    assert response.status == 400
+    body = await response.text()
+    assert "same browser" in body
+    assert "https://discord.com/channels/1/42" in body
+    bot.openid.verify.assert_not_awaited()
+    assert (await invoke(bot, client, state)).status == 200
+
+
 async def test_discord_failure_preserves_link_for_retry(env):
     bot, client = env
     bot.sync.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "")
