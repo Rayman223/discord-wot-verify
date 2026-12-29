@@ -56,13 +56,13 @@ def test_migrations_restart_and_monthly_due(tmp_path):
     path = str(tmp_path / "test.sqlite3")
     db = Store(path)
     db.link(1, "eu", 10, "Player")
-    assert len(db.due()) == 1
+    assert len(db.sync_batches("eu")[0]) == 1
     db.mark_synced(1, "NewName")
-    assert not db.due()
+    assert not db.sync_batches("eu")[0]
     db.close()
     db = Store(path)
     assert db.get(1)["nickname"] == "NewName"
-    assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 13
+    assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 15
     with pytest.raises(sqlite3.IntegrityError):
         db.db.execute("INSERT INTO links VALUES (2, 'eu', 10, 'Duplicate', 0)")
     db.close()
@@ -78,7 +78,7 @@ def test_signed_channel_and_legacy_links(store):
     assert states.consume_details(legacy) == (456, 0)
 
 
-@pytest.mark.parametrize("version", [4, 11, 12])
+@pytest.mark.parametrize("version", [4, 11, 12, 13, 14])
 def test_upgrade_existing_database_preserves_links_and_is_idempotent(tmp_path, version):
     from pathlib import Path
 
@@ -96,14 +96,33 @@ def test_upgrade_existing_database_preserves_links_and_is_idempotent(tmp_path, v
         connection.execute("INSERT INTO audit_failures VALUES (7, 86, 456)")
     if version == 12:
         connection.execute("INSERT INTO sync_issues VALUES (7, 'clan', 'rank_lost', 0)")
+    if version == 13:
+        connection.execute("INSERT INTO sync_issues VALUES (7, 'discord', 'hierarchy', 4000000000)")
+        connection.execute("INSERT INTO links VALUES (8, 'eu', 101, 'Other', 123)")
+        connection.execute("INSERT INTO sync_issues VALUES (8, 'technical', 'wg_clan', 4000000000)")
+        connection.execute("INSERT INTO clan_sync_reviews VALUES (8, 'rank_lost')")
+        connection.execute("INSERT INTO audit_failures VALUES (8, 2, 456)")
     connection.commit()
     connection.close()
     for _ in range(2):
         db = Store(path)
         assert db.get(7)["synced_at"] == 123
-        assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 13
+        assert db.db.execute("SELECT count(*) FROM migrations").fetchone()[0] == 15
+        assert not db.skipped_contact_tags()
+        if version == 13:
+            assert {row["discord_id"] for row in db.sync_batches("eu")[0]} == {7, 8}
+            assert [tuple(r) for r in db.db.execute("SELECT * FROM sync_issues")] == [
+                (8, "technical", "wg_clan", 0)
+            ]
+            assert tuple(db.db.execute("SELECT * FROM audit_failures").fetchone()) == (8, 2, 456)
+            assert (
+                db.db.execute(
+                    "SELECT clan_reason FROM clan_sync_reviews WHERE discord_id=8"
+                ).fetchone()[0]
+                == "rank_lost"
+            )
         if version == 12:
-            assert not db.record_sync_review(7, "clan", "rank_lost")
+            assert not db.record_clan_review(7, "rank_lost")
             assert not db.db.execute("SELECT * FROM sync_issues").fetchall()
         if version == 11:
             assert tuple(db.db.execute("SELECT * FROM audit_failures").fetchone()) == (7, 86, 456)
@@ -111,57 +130,14 @@ def test_upgrade_existing_database_preserves_links_and_is_idempotent(tmp_path, v
         db.close()
 
 
-def test_discord_deferral_survives_restart_and_expires_after_30_days(tmp_path):
-    path = str(tmp_path / "deferred.sqlite3")
-    db = Store(path)
-    db.link(7, "eu", 100, "Player")
-    with patch("wot_verify.store.time.time", return_value=4_000_000):
-        db.record_sync_review(7, "discord", "hierarchy")
-    db.close()
-    db = Store(path)
-    boundary = 4_000_000 + 30 * 86400
-    db.sync_failure_notice(7, 4_000_100, "wg_nickname")
-    issue = db.db.execute("SELECT * FROM sync_issues WHERE discord_id=7").fetchone()
-    assert (issue["kind"], issue["reason"]) == ("technical", "wg_nickname")
-    assert issue["retry_after"] == boundary
-    with patch("wot_verify.store.time.time", return_value=boundary - 1):
-        assert not db.due() and not db.due_link(7)
-    with patch("wot_verify.store.time.time", return_value=boundary):
-        assert db.due()[0]["discord_id"] == 7
-        assert db.due_link(7)["synced_at"] == 0
-    db.unlink(7)
-    assert not db.db.execute("SELECT * FROM sync_issues").fetchall()
-    db.close()
-
-
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_clan_review_keeps_original_rename_deadline(store, interrupted):
+def test_clan_review_clears_technical_issue_without_deferring_retry(store):
     store.link(7, "eu", 100, "Player")
     store.reserve_contact(7, "eu", 42)
-    start = 4_000_000
-    with patch("wot_verify.store.time.time", return_value=start):
-        store.record_sync_review(7, "discord", "owner")
-    with patch("wot_verify.store.time.time", return_value=start + 86400):
-        if interrupted:
-            store.sync_failure_notice(7, start + 86400, "wg_clan")
-        assert store.record_sync_review(7, "clan", "rank_lost")
-        assert not store.due() and not store.due_link(7)
-        issue = store.db.execute("SELECT * FROM sync_issues WHERE discord_id=7").fetchone()
-        assert issue["kind"] == "discord"
-        assert issue["reason"] == ("deferred" if interrupted else "owner")
-        assert issue["retry_after"] == start + 30 * 86400
-    with patch("wot_verify.store.time.time", return_value=start + 30 * 86400):
-        assert store.due_link(7) is not None
-        assert not store.record_sync_review(7, "clan", "rank_lost")
-        assert not store.db.execute("SELECT * FROM sync_issues").fetchall()
-
-
-def test_failed_nickname_edit_after_hierarchy_change_lifts_deferral(store):
-    store.link(7, "eu", 100, "Player")
-    store.record_sync_review(7, "discord", "hierarchy")
-    assert not store.due()
-    store.sync_failure_notice(7, 4_000_100, "nickname")
-    assert store.due_link(7) is not None
+    store.sync_failure_notice(7, 4_000_100, "wg_clan")
+    assert store.record_clan_review(7, "rank_lost")
+    assert store.sync_batches("eu")[0][0]["discord_id"] == 7
+    assert not store.record_clan_review(7, "rank_lost")
+    assert not store.db.execute("SELECT * FROM sync_issues").fetchall()
 
 
 def test_retry_hashes_and_bindings_survive_restart(tmp_path):

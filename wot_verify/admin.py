@@ -74,6 +74,24 @@ REPORT_ERRORS = frozenset(
     }
 )
 
+ERROR_METRICS = REPORT_ERRORS | {
+    "sync_clan",
+    "sync_technical",
+    "failures",
+    "repeated_failures",
+    "failure_total",
+    "failure_max",
+    "tags_pending",
+    "orphan_contacts",
+    "players_unlinked",
+    "linked_without_player",
+    "player_visitor",
+    "contact_without_player",
+    "reservation_without_role",
+    "role_without_reservation",
+}
+NAME_ERRORS = {"nickname_mismatch", "tag_mismatch", "desynchronized"}
+
 
 def role_ids(member):
     return {role.id for role in member.roles}
@@ -97,12 +115,19 @@ class Review:
     contact_valid: bool = False
     linked: bool = False
     reasons: list = field(default_factory=list)
+    protected: str | None = None
+
+    def classify_nickname(self, member):
+        # Only a verified link makes a protected display name informational.
+        # Keep valid/contact_valid strict for import and conflict checks.
+        if NAME_ERRORS.intersection(self.reasons) and (limit := nickname_limit(member)):
+            self.protected = limit
+            self.reasons = [key for key in self.reasons if key not in NAME_ERRORS]
 
 
 class Inspection:
-    def __init__(self, bot, *, now=None):
+    def __init__(self, bot):
         self.bot = bot
-        self.started_at = int(time.time()) if now is None else now
         self.metrics = dict.fromkeys(LIVE_KEYS, 0)
         self.reviews = []
         self.complete = False
@@ -119,7 +144,7 @@ class Inspection:
             self.issues = {
                 row["discord_id"]: row
                 for row in bot.store.db.execute(
-                    """SELECT discord_id, kind, reason, retry_after, failures, clan_reason FROM links
+                    """SELECT discord_id, kind, reason, failures, clan_reason FROM links
                        LEFT JOIN sync_issues USING (discord_id)
                        LEFT JOIN audit_failures USING (discord_id)
                        LEFT JOIN clan_sync_reviews USING (discord_id)
@@ -220,6 +245,8 @@ class Inspection:
                     and "clan_changed" not in result.reasons
                     and "unsafe_role" not in result.reasons
                 )
+        if result.linked:
+            result.classify_nickname(member)
         return result
 
     async def review_absent_contact(self, discord_id, *, wg=None):
@@ -464,6 +491,10 @@ class Inspection:
                 if current is None:
                     self.metrics["imported"] += 1
                     review.reasons.append("imported")
+                    previous = set(review.reasons)
+                    review.classify_nickname(fresh)
+                    for key in previous.difference(review.reasons):
+                        self.metrics[key] -= 1
                 if clan and not had_contact:
                     self.metrics["contacts_imported"] += 1
                     review.reasons.append("contacts_imported")
@@ -510,7 +541,11 @@ def review_action(reasons, kind, linked, *, rename_blocked):
     return "admin_check_resync" if linked else "admin_check_identity"
 
 
-def error_cards(bot, inspection):
+def highlight(line, styled):
+    return f"🔴 **{line}**" if styled else line
+
+
+def error_cards(bot, inspection, *, styled=False):
     reviews = {review.member_id: review for review in inspection.reviews}
     # A partial scan may not have reached a player with a stored failure.
     unchecked = inspection.issues.keys() - reviews.keys()
@@ -530,15 +565,13 @@ def error_cards(bot, inspection):
             reasons.append("contact_without_player")
         if (
             member
-            and (stored or reasons)
+            and (linked or reasons)
             and has_contact != reserved
             and "unsafe_role" not in reasons
         ):
             reasons.append(
                 "role_without_reservation" if has_contact else "reservation_without_role"
             )
-        if not reasons and not issue:
-            continue
         nickname = review.nickname or (stored["nickname"] if stored else None)
         account_id = review.account_id or (stored["account_id"] if stored else None)
         absent = "linked_absent" in review.reasons or (
@@ -569,42 +602,39 @@ def error_cards(bot, inspection):
                 reasons.append("clan_name_long")
             elif "tag_mismatch" in reasons:
                 card.append(f"{bot.t('status_expected_nickname')} · {report_name(target)}")
+        if not reasons and not issue:
+            continue
         kind = None
         if clan_reason:
             detail = bot.t(
                 "metric_" + clan_reason if clan_reason in REPORT_ERRORS else "sync_" + clan_reason
             )
-            card.append(bot.t("admin_sync_clan").format(detail=detail))
+            card.append(highlight(bot.t("admin_sync_clan").format(detail=detail), styled))
         if issue and (issue["kind"] or issue["failures"]):
             kind = issue["kind"] or "legacy"
             reason = issue["reason"] or "unknown"
             detail = bot.t("sync_" + reason)
-            card.append(bot.t("admin_sync_" + kind).format(detail=detail, count=issue["failures"]))
-            if (issue["retry_after"] or 0) > inspection.started_at:
-                card.append(bot.t("admin_sync_retry").format(timestamp=issue["retry_after"]))
+            line = bot.t("admin_sync_" + kind).format(detail=detail, count=issue["failures"])
+            card.append(highlight(line, styled))
         rename_blocked = False
         if linked and member and "nickname_mismatch" in reasons:
-            limit = nickname_limit(member)
             me = getattr(member.guild, "me", None)
-            if not limit and me is not None and not me.guild_permissions.manage_nicknames:
-                limit = "missing_nickname_permission"
-            # Keep the last restriction for context, but prefer current permissions for advice.
-            rename_blocked = bool(limit) or (me is None and kind == "discord")
-            if limit and (kind != "discord" or issue["reason"] != limit):
-                card.append("• " + bot.t("sync_" + limit))
+            if me is not None and not me.guild_permissions.manage_nicknames:
+                rename_blocked = True
+                card.append(highlight("• " + bot.t("sync_missing_nickname_permission"), styled))
         wrong_region = stored is not None and stored["region"] != bot.config.region
         if wrong_region:
             detail = bot.t("admin_wrong_region").format(
                 stored=report_name(stored["region"].upper()), allowed=bot.config.region.upper()
             )
-            card.append("• " + detail)
+            card.append(highlight("• " + detail, styled))
             # Keep the unavailable count, but show the specific cause on this card.
             if "wg_unknown" in reasons:
                 reasons.remove("wg_unknown")
         for reason in reasons:
             if reason != clan_reason:
                 label = "sync_clan_name_long" if reason == "clan_name_long" else "metric_" + reason
-                card.append("• " + bot.t(label))
+                card.append(highlight("• " + bot.t(label), styled))
         if absent:
             reasons.append("linked_absent")
         # Use the saved clan finding for advice only if the live check was inconclusive.
@@ -620,21 +650,25 @@ def error_cards(bot, inspection):
         yield "\n".join(card) + "\n"
 
 
-def report_sections(bot, local, inspection=None, *, applying=False, importing=False):
+def report_sections(bot, local, inspection=None, *, applying=False, importing=False, styled=False):
+    def metric(key, value):
+        line = f"{bot.t('metric_' + key)}: {value if value is not None else bot.t('status_never')}"
+        return highlight(
+            line, styled and key in ERROR_METRICS and isinstance(value, int) and value > 0
+        )
+
     title = "admin_applied" if applying else "admin_preview" if importing else "admin_stats_title"
     lines = [bot.t("admin_local_note")]
     for key, value in local.items():
         if key in {"oldest", "newest"} and value is not None:
             value = datetime.fromtimestamp(value, UTC).isoformat()
-        lines.append(
-            f"{bot.t('metric_' + key)}: {value if value is not None else bot.t('status_never')}"
-        )
+        lines.append(metric(key, value))
     if inspection is not None:
         lines.extend(
             ["", bot.t("admin_coverage").format(done=inspection.processed, total=inspection.total)]
         )
         if not inspection.complete or inspection.partial:
-            lines.append(bot.t("admin_partial"))
+            lines.append(highlight(bot.t("admin_partial"), styled))
         for key, value in inspection.metrics.items():
             if key == "linked_absent" and not inspection.discord_complete:
                 value = bot.t("status_unknown")
@@ -642,12 +676,21 @@ def report_sections(bot, local, inspection=None, *, applying=False, importing=Fa
                 key == "contact_roles" and not getattr(bot.config, "clan_role_id", 0)
             ):
                 value = bot.t("status_disabled")
-            lines.append(f"{bot.t('metric_' + key)}: {value}")
+            lines.append(metric(key, value))
+        for review in inspection.reviews:
+            if review.protected:
+                lines.append(
+                    bot.t("admin_nickname_unchanged").format(
+                        name=report_name(review.name),
+                        discord_id=review.member_id,
+                        detail=bot.t("sync_" + review.protected),
+                    )
+                )
     yield bot.t(title), lines
     if inspection is not None:
         yield (
             bot.t("admin_errors_title"),
-            list(error_cards(bot, inspection)) or [bot.t("admin_no_errors")],
+            list(error_cards(bot, inspection, styled=styled)) or [bot.t("admin_no_errors")],
         )
 
 
@@ -673,14 +716,18 @@ class ReportView(discord.ui.View):
         self.pages = []
         self.titles = []
         for title, blocks in report_sections(
-            bot, local, inspection, applying=applying, importing=importing
+            bot, local, inspection, applying=applying, importing=importing, styled=True
         ):
             self.titles.append(title)
             self.pages.append("")
+            size = 0
             for block in blocks:
-                if len(self.pages[-1]) + len(block) + 1 > 3500:
+                length = len(block.encode("utf-16-le")) // 2 + 1
+                if size + length > 4000:
                     self.titles.append(title)
                     self.pages.append("")
+                    size = 0
+                size += length
                 self.pages[-1] += block + "\n"
         self.index = 0
         self.update_buttons()
@@ -690,7 +737,13 @@ class ReportView(discord.ui.View):
         self.next.disabled = self.index == len(self.pages) - 1
 
     def embed(self):
-        embed = discord.Embed(title=self.titles[self.index], description=self.pages[self.index])
+        page = self.pages[self.index]
+        color = (
+            discord.Color.red()
+            if any(line.startswith("🔴 **") for line in page.splitlines())
+            else None
+        )
+        embed = discord.Embed(title=self.titles[self.index], description=page, color=color)
         embed.set_footer(text=f"{self.index + 1}/{len(self.pages)}")
         return embed
 
@@ -724,7 +777,7 @@ def register_admin_commands(bot):
             log.info("Admin operation started: import=%s apply=%s", importing, confirm)
             now = int(time.time())
             local = local_statistics(bot.store, now)
-            inspection = Inspection(bot, now=now)
+            inspection = Inspection(bot)
             view = ReportView(bot, local, importing=importing)
             async with asyncio.timeout(DISCORD_TIMEOUT):
                 message = await interaction.followup.send(

@@ -111,12 +111,15 @@ async def status_report(bot, discord_id):
         hints.append(bot.t("status_tag_pending"))
     needs_rename = expected is not None and without_birthday_candles(current) != expected
     me = member.guild.me
-    blocked = needs_rename and (
-        nickname_limit(member) or (me is not None and not me.guild_permissions.manage_nicknames)
-    )
-    if bot.config.role_id not in roles or (needs_rename and not blocked):
+    protected = needs_rename and nickname_limit(member)
+    missing_permission = me is not None and not me.guild_permissions.manage_nicknames
+    if bot.config.role_id not in roles or (
+        needs_rename and not protected and not missing_permission
+    ):
         hints.append(bot.t("status_resync_hint"))
-    if blocked:
+    if protected:
+        hints.append(bot.t("status_nickname_unchanged"))
+    elif needs_rename and missing_permission:
         hints.append(bot.t("status_nickname_blocked"))
     report.description = "\n".join(hints) if hints else bot.t("status_ok")
     return report

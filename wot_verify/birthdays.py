@@ -10,7 +10,7 @@ import aiohttp
 import discord
 
 from .birthday_store import BirthdayStore
-from .nicknames import display_name, without_birthday_candles
+from .nicknames import display_name, nickname_limit, without_birthday_candles
 from .wargaming import BATCH_SIZE
 
 log = logging.getLogger(__name__)
@@ -134,6 +134,8 @@ class Birthdays:
         has_candles = base != current
         if target == base:
             return not has_candles, False
+        if nickname_limit(member):
+            return not has_candles, target != current
         now = datetime.now(UTC)
         self.store.track(self.bot.config.guild_id, member.id, 0)
         if target != current:
@@ -148,7 +150,7 @@ class Birthdays:
         """Explicit role/link withdrawal also removes managed or legacy candles."""
         guild_id = self.bot.config.guild_id
         if not self.enabled and self.store.decoration(guild_id, member.id) is None:
-            return
+            return True
         if refresh:
             # Member.edit returns a new object; a previous tag edit does not update
             # the caller's member snapshot. Never restore that obsolete tag here.
@@ -157,13 +159,16 @@ class Birthdays:
                 member = await self.bot.member(member.id)
             except discord.NotFound:
                 self.store.forget(guild_id, member.id)
-                return
+                return True
         nickname = member.nick
         base = without_birthday_candles(nickname)
         if base != nickname:
             self.store.track(guild_id, member.id, 0)
+            if nickname_limit(member):
+                return False
             await member.edit(nick=base or None, reason="WoT birthday decoration removed")
         self.store.forget(guild_id, member.id)
+        return True
 
     async def tick(self, *, now=None):
         fixed_now = now
@@ -235,6 +240,8 @@ class Birthdays:
             # There is no server nickname to clean and no decoration to add.
             self.store.forget(guild_id, discord_id)
             return (row, age, False) if age else None
+        if nickname_limit(member):
+            return (row, age, base == current) if age else None
         target = self.prepare_nickname(row, base, current=member.nick, now=now)
         if age and target == base:
             # Even the compact form exceeds the limit: leave Discord untouched,

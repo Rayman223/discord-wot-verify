@@ -285,3 +285,26 @@ async def test_request_validates_endpoint_response_shape(data, expected_type, ok
     else:
         with pytest.raises(ValueError, match="wg_error"):
             await wg.request("account/list", data_type=expected_type)
+
+
+async def test_daily_nicknames_only_reads_requested_ids_in_batches_and_skips_unknown():
+    wg = Wargaming(None, "app", "eu")
+    wg.request = AsyncMock(
+        side_effect=[
+            {
+                "1": {"nickname": "NewName"},
+                "2": None,
+                "3": {"nickname": ""},
+                "101": {"nickname": "WrongBatch"},
+            },
+            ValueError("wg_error"),
+            {"201": {"nickname": "OtherName"}},
+        ]
+    )
+    names = await wg.nicknames([*range(1, 202), 1])
+    assert names == {1: "NewName", 201: "OtherName"}
+    requests = wg.request.await_args_list
+    assert [len(call.kwargs["account_id"].split(",")) for call in requests] == [100, 100, 1]
+    assert all(
+        call.args == ("account/info",) and call.kwargs["fields"] == "nickname" for call in requests
+    )

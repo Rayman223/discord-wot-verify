@@ -726,9 +726,10 @@ async def test_blocked_candle_edit_does_not_defer_matching_identity(
     assert env.bot.store.contact_tags(7) == [" [TAG]"]
     assert not env.bot.store.db.execute("SELECT * FROM sync_issues").fetchall()
     member.nick = "Player 🕯x14"
-    with pytest.raises(ValueError, match="nickname_blocked"):
-        await env.bot.sync(env.bot.store.get(7))
-    assert env.bot.store.db.execute("SELECT retry_after FROM sync_issues").fetchone()[0] > 0
+    assert await env.bot.sync(env.bot.store.get(7))
+    await env.service.process_member(7, NOW)
+    member.edit.assert_not_awaited()
+    assert not env.bot.store.db.execute("SELECT * FROM sync_issues").fetchall()
 
 
 @pytest.mark.parametrize("birthday", [False, True])
@@ -962,3 +963,16 @@ async def test_midnight_during_delivery_never_pings_yesterdays_birthdays(
     env.channel.send.assert_not_awaited()
     saved = env.bot.store.db.execute("SELECT state FROM birthday_announcements").fetchone()
     assert saved["state"] == "cancelled"
+
+
+async def test_protected_nickname_skips_birthday_preview_and_keeps_unlink_cleanup_pending(env):
+    member = env.add(nickname="Player")
+    member.guild.owner_id = member.id
+    env.bot.role = lambda _: SimpleNamespace(id=2)
+    assert await env.service.preview(member.id, 14) == (True, True)
+    assert env.service.store.decoration(1, member.id) is None
+    member.nick = "Player 🕯"
+    assert not await env.bot.remove(member.id)
+    assert env.bot.store.get(member.id) is None
+    assert env.service.store.decoration(1, member.id) is not None
+    member.edit.assert_not_awaited()
