@@ -196,7 +196,7 @@ class VerifyBot(discord.Client):
                 step = "wg_clan"
                 tagged = await self.contact_nickname(row, nickname)
                 suffix = tagged[len(nickname) :]
-                self.store.remember_tag(discord_id, suffix)
+                self.store.remember_tag(discord_id, suffix, verified=True)
 
             step = "player_role"
             role = self.role(member)
@@ -342,7 +342,7 @@ class VerifyBot(discord.Client):
                 self.store.release_contact(discord_id)
             raise
         # On timeout/unknown Discord result, keep the reservation to prevent duplicates.
-        self.store.remember_tag(discord_id, f" [{membership[2]}]")
+        self.store.remember_tag(discord_id, f" [{membership[2]}]", verified=True)
         self.store.queue_contact_notice(
             discord_id, row["region"], row["account_id"], membership[0], membership[2], channel_id
         )
@@ -394,9 +394,11 @@ class VerifyBot(discord.Client):
         self.store.release_contact(discord_id)
         if contact or (member and has_role):
             await self.audit.emit("contact_removed", discord_id)
-        if member and member.nick:
+        # A confirmed tag can come from the global display name without a server nickname.
+        current = display_name(member) if member else None
+        if current:
             for suffix in self.store.contact_tags(discord_id):
-                nickname = without_managed_tag(member.nick, suffix)
+                nickname = without_managed_tag(current, suffix)
                 if nickname is not None:
                     try:
                         await member.edit(

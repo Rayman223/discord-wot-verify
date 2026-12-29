@@ -688,6 +688,21 @@ def freeze_calendar(monkeypatch, now=NOW):
     monkeypatch.setattr("wot_verify.birthdays.datetime", Frozen)
 
 
+async def test_birthday_preserves_matching_global_name_after_sync(env, monkeypatch):
+    freeze_calendar(monkeypatch, NOW - timedelta(days=1))
+    member = env.add(nickname=None)
+    member.display_name = "Player [TAG]"
+    member.roles.append(SimpleNamespace(id=3))
+    env.bot.store.reserve_contact(7, "eu", 42)
+    env.bot.role = lambda _: SimpleNamespace(id=2)
+    await env.bot.sync(env.bot.store.get(7))
+    member.edit.assert_not_awaited()
+    await env.service.process_member(7, NOW)
+    assert member.nick == "Player [TAG] " + "🕯" * 14
+    await env.service.process_member(7, NOW + timedelta(days=1))
+    assert member.nick == "Player [TAG]"
+
+
 async def test_resync_and_contact_claim_recompose_candles_without_changing_stored_identity(
     env, monkeypatch
 ):

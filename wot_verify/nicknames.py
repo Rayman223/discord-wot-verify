@@ -6,7 +6,7 @@ _CANDLES = re.compile("🕯[\ufe0e\ufe0f]?(?:x[1-9][0-9]*(?![0-9A-Za-z_]))?")
 
 
 def display_name(member):
-    return member.nick or getattr(member, "display_name", None)
+    return member.nick or getattr(member, "display_name", None) or getattr(member, "name", None)
 
 
 def nickname_limit(member):

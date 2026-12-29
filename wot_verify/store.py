@@ -131,6 +131,8 @@ class Store:
             self.db.execute("DELETE FROM challenges WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM links WHERE discord_id=?", (discord_id,))
             self._clear_sync_issues(discord_id)
+            self._clear_clan_review(discord_id)
+            self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM retry_sessions WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM verification_notices WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM clan_contact_notices WHERE discord_id=?", (discord_id,))
@@ -160,12 +162,12 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM clan_contacts WHERE discord_id=?", (discord_id,))
             self.db.execute("DELETE FROM clan_contact_notices WHERE discord_id=?", (discord_id,))
-            self.db.execute(
-                "DELETE FROM sync_issues WHERE discord_id=? AND kind='clan'", (discord_id,)
-            )
+            self._clear_clan_review(discord_id)
 
-    def remember_tag(self, discord_id, suffix):
+    def remember_tag(self, discord_id, suffix, *, verified=False):
         with self.db:
+            if verified:
+                self._clear_clan_review(discord_id)
             self.db.execute(
                 "INSERT OR IGNORE INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix)
             )
@@ -187,9 +189,7 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM clan_tag_state WHERE discord_id=?", (discord_id,))
             self.db.execute("INSERT INTO clan_tag_state VALUES (?, ?)", (discord_id, suffix))
-            self.db.execute(
-                "DELETE FROM sync_issues WHERE discord_id=? AND kind='clan'", (discord_id,)
-            )
+            self._clear_clan_review(discord_id)
 
     def due(self):
         now = int(time.time())
@@ -293,9 +293,20 @@ class Store:
             return row
 
     def record_sync_review(self, discord_id, kind, reason):
-        retry_after = int(time.time()) + SYNC_INTERVAL if kind == "discord" else 0
         with self.db:
-            self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
+            self._reset_failure_count(discord_id)
+            if kind == "clan":
+                self.db.execute("DELETE FROM sync_issues WHERE discord_id=?", (discord_id,))
+                return (
+                    self.db.execute(
+                        """INSERT INTO clan_sync_reviews VALUES (?, ?)
+                       ON CONFLICT(discord_id) DO UPDATE SET clan_reason=excluded.clan_reason
+                       WHERE clan_reason != excluded.clan_reason""",
+                        (discord_id, reason),
+                    ).rowcount
+                    == 1
+                )
+            retry_after = int(time.time()) + SYNC_INTERVAL
             return (
                 self.db.execute(
                     """INSERT INTO sync_issues VALUES (?, ?, ?, ?)
@@ -310,8 +321,12 @@ class Store:
 
     def sync_failure_notice(self, discord_id, now, reason="unknown"):
         with self.db:
+            # An early manual failure cannot establish whether a blocked rename is possible.
             self.db.execute(
-                "INSERT OR REPLACE INTO sync_issues VALUES (?, 'technical', ?, 0)",
+                """INSERT INTO sync_issues VALUES (?, 'technical', ?, 0)
+                   ON CONFLICT(discord_id) DO UPDATE SET
+                       kind=excluded.kind, reason=excluded.reason,
+                       retry_after=CASE WHEN excluded.reason='nickname' THEN 0 ELSE retry_after END""",
                 (discord_id, reason),
             )
             self.db.execute(
@@ -333,8 +348,21 @@ class Store:
             self._clear_sync_issues(discord_id)
 
     def _clear_sync_issues(self, discord_id):
-        self.db.execute("DELETE FROM audit_failures WHERE discord_id=?", (discord_id,))
+        # A departure or a player-only sync does not revalidate a reserved clan slot.
+        self._reset_failure_count(discord_id)
         self.db.execute("DELETE FROM sync_issues WHERE discord_id=?", (discord_id,))
+
+    def _clear_clan_review(self, discord_id):
+        self.db.execute("DELETE FROM clan_sync_reviews WHERE discord_id=?", (discord_id,))
+
+    def _reset_failure_count(self, discord_id):
+        # Reset the streak independently of the 24-hour notification limit.
+        self.db.execute(
+            "DELETE FROM audit_failures WHERE discord_id=? AND notified_at=0", (discord_id,)
+        )
+        self.db.execute(
+            "UPDATE audit_failures SET failures=0 WHERE discord_id=? AND failures>0", (discord_id,)
+        )
 
     def contacts_page(self, page, size=5):
         total = self.db.execute("SELECT count(*) FROM clan_contacts").fetchone()[0]

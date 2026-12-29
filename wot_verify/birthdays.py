@@ -10,7 +10,7 @@ import aiohttp
 import discord
 
 from .birthday_store import BirthdayStore
-from .nicknames import without_birthday_candles
+from .nicknames import display_name, without_birthday_candles
 from .wargaming import BATCH_SIZE
 
 log = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ class Birthdays:
         times out; the next normal pass restores the real birthday state.
         """
         member = await self.bot.member(discord_id)
-        current = member.nick or member.name
+        current = display_name(member)
         base = without_birthday_candles(current)
         target = self.decorated_nickname(base, age)
         has_candles = base != current
@@ -225,17 +225,18 @@ class Birthdays:
                 return None
             await self.cleanup(member)
             return None
-        base = without_birthday_candles(member.nick or member.name)
+        current = display_name(member)
+        base = without_birthday_candles(current)
         target = self.prepare_nickname(row, base, current=member.nick, now=now)
         age = birthday_age(self.store.created_at(row["region"], row["account_id"]), local.date())
         if age and target == base:
             # Even the compact form exceeds the limit: leave Discord untouched,
             # including any existing decoration, but still announce the birthday.
-            return row, age, base == (member.nick or member.name)
+            return row, age, base == current
         if target == base and without_birthday_candles(member.nick) != member.nick:
             # Adopt legacy decorations for cleanup; preserve identity and clan tag.
             self.store.track(guild_id, discord_id, 0)
-        cleaned = target == (member.nick or member.name)
+        cleaned = target == current
         if not cleaned:
             try:
                 await member.edit(nick=target, reason="WoT account anniversary")
@@ -250,7 +251,7 @@ class Birthdays:
                 self.store.created_at(row["region"], row["account_id"]), local.date()
             )
             if age:
-                return row, age, not cleaned and base == (member.nick or member.name)
+                return row, age, not cleaned and base == current
         return None
 
     def announcement_line(self, discord_id, age, *, external_candles=False):
@@ -397,7 +398,7 @@ class Birthdays:
                             self.store.created_at(saved["region"], saved["account_id"]),
                             local.date(),
                         )
-                        nickname = member.nick or member.name
+                        nickname = display_name(member)
                         lines.append(
                             self.announcement_line(
                                 member.id,

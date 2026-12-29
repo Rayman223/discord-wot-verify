@@ -118,10 +118,11 @@ class Inspection:
             self.issues = {
                 row["discord_id"]: row
                 for row in bot.store.db.execute(
-                    """SELECT discord_id, kind, reason, failures FROM links
+                    """SELECT discord_id, kind, reason, failures, clan_reason FROM links
                        LEFT JOIN sync_issues USING (discord_id)
                        LEFT JOIN audit_failures USING (discord_id)
-                       WHERE kind IS NOT NULL OR failures IS NOT NULL"""
+                       LEFT JOIN clan_sync_reviews USING (discord_id)
+                       WHERE kind IS NOT NULL OR failures>0 OR clan_reason IS NOT NULL"""
                 )
             }
             self.contacts = {
@@ -487,6 +488,12 @@ def report_name(name):
 def review_action(reasons, kind, linked):
     if "identity_conflict" in reasons:
         return "admin_check_identity"
+    if "visitor_failed" in reasons:
+        return "admin_check_visitor"
+    if "clan_name_long" in reasons:
+        return "admin_check_length"
+    if reasons & {"role_without_reservation", "reservation_without_role"}:
+        return "admin_check_reservation"
     if reasons & {"rank_lost", "clan_changed", "contact_conflict"} or kind == "clan":
         return "admin_check_contact"
     if "linked_absent" in reasons:
@@ -506,13 +513,25 @@ def error_cards(bot, inspection):
     for member_id in inspection.issues.keys() - reviews.keys():
         member = inspection.members.get(member_id)
         name = display_name(member) if member else ""
-        reviews[member_id] = Review(member_id, name, set())
+        reviews[member_id] = Review(member_id, name, role_ids(member) if member else set())
     for review in sorted(reviews.values(), key=lambda r: (r.name.casefold(), r.member_id)):
         reasons = [key for key in dict.fromkeys(review.reasons) if key in REPORT_ERRORS]
         issue = inspection.issues.get(review.member_id)
+        stored = inspection.links.get(review.member_id)
+        member = inspection.members.get(review.member_id)
+        has_contact = getattr(bot.config, "clan_role_id", 0) in review.roles
+        reserved = review.member_id in inspection.contacts or "contacts_imported" in review.reasons
+        if (
+            member
+            and (stored or reasons)
+            and has_contact != reserved
+            and "unsafe_role" not in reasons
+        ):
+            reasons.append(
+                "role_without_reservation" if has_contact else "reservation_without_role"
+            )
         if not reasons and not issue:
             continue
-        stored = inspection.links.get(review.member_id)
         nickname = review.nickname or (stored["nickname"] if stored else None)
         account_id = review.account_id or (stored["account_id"] if stored else None)
         absent = "linked_absent" in review.reasons or (
@@ -529,22 +548,32 @@ def error_cards(bot, inspection):
                 account_id=account_id or "—",
             )
         ]
+        clan_reason = issue["clan_reason"] if issue else None
         if (
             stored
-            and "tag_mismatch" in reasons
+            and review.nickname
             and review.clan
-            and getattr(bot.config, "clan_role_id", 0) in review.roles
+            and has_contact
+            and reserved
             and not {"rank_lost", "clan_changed"}.intersection(reasons)
         ):
-            target = report_name(f"{review.nickname} [{review.clan[2]}]")
-            card.append(f"{bot.t('status_expected_nickname')} · {target}")
+            target = f"{review.nickname} [{review.clan[2]}]"
+            if len(target) > 32:
+                clan_reason = "clan_name_long"
+            elif "tag_mismatch" in reasons:
+                card.append(f"{bot.t('status_expected_nickname')} · {report_name(target)}")
         kind = None
-        if issue:
+        if clan_reason:
+            detail = bot.t(
+                "metric_" + clan_reason if clan_reason in REPORT_ERRORS else "sync_" + clan_reason
+            )
+            card.append(bot.t("admin_sync_clan").format(detail=detail))
+            kind = "clan"
+        if issue and (issue["kind"] or issue["failures"]):
             kind = issue["kind"] or "legacy"
             reason = issue["reason"] or "unknown"
-            detail = bot.t("metric_" + reason if reason in REPORT_ERRORS else "sync_" + reason)
+            detail = bot.t("sync_" + reason)
             card.append(bot.t("admin_sync_" + kind).format(detail=detail, count=issue["failures"]))
-        member = inspection.members.get(review.member_id)
         if stored and member and "nickname_mismatch" in reasons:
             limit = nickname_limit(member)
             if limit and kind != "discord":
@@ -552,11 +581,15 @@ def error_cards(bot, inspection):
                 if kind in (None, "legacy"):
                     kind = "discord"
         for reason in reasons:
-            if not issue or issue["reason"] != reason:
+            if reason != clan_reason:
                 card.append("• " + bot.t("metric_" + reason))
         if absent:
             reasons.append("linked_absent")
-        action = review_action(set(reasons), kind, stored is not None)
+        if clan_reason:
+            reasons.append(clan_reason)
+        action = review_action(
+            set(reasons), kind, stored is not None or "imported" in review.reasons
+        )
         card.append("→ " + bot.t(action))
         yield "\n".join(card) + "\n"
 
